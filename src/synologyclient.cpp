@@ -12,13 +12,21 @@
 #include <QNetworkCookieJar>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QUrlQuery>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <linux/fs.h>
+#endif
 
 #include "syncstore.h"
 
@@ -54,6 +62,88 @@ QString certSha256(const QSslCertificate &cert) {
     if (cert.isNull())
         return {};
     return QString::fromLatin1(cert.digest(QCryptographicHash::Sha256).toHex()).toLower();
+}
+
+// Single-pass streaming QIODevice wrapper that hashes the exact bytes read for
+// multipart upload, eliminating any double-read race between hash and send.
+class HashingFileDevice : public QIODevice {
+public:
+    explicit HashingFileDevice(int fd, qint64 totalSize, QObject *parent = nullptr)
+        : QIODevice(parent), m_size(totalSize), m_hasher(QCryptographicHash::Sha256) {
+        m_opened = m_file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle);
+        if (m_opened)
+            open(QIODevice::ReadOnly);
+    }
+
+    bool isValid() const { return m_opened; }
+    bool isSequential() const override { return false; }
+    qint64 size() const override { return m_size; }
+    bool seek(qint64 pos) override {
+        if (!m_opened || !m_file.seek(pos))
+            return false;
+        if (pos == 0) {
+            m_hasher.reset();
+            m_bytesRead = 0;
+        }
+        return QIODevice::seek(pos);
+    }
+    qint64 bytesTransferred() const { return m_bytesRead; }
+    QString sha256Hex() const { return QString::fromLatin1(m_hasher.result().toHex()).toLower(); }
+
+protected:
+    qint64 readData(char *data, qint64 maxlen) override {
+        if (!m_opened)
+            return -1;
+        const qint64 n = m_file.read(data, maxlen);
+        if (n > 0) {
+            m_hasher.addData(QByteArrayView(data, n));
+            m_bytesRead += n;
+        }
+        return n;
+    }
+
+    qint64 writeData(const char *, qint64) override { return -1; }
+
+private:
+    QFile m_file;
+    bool m_opened = false;
+    qint64 m_size = 0;
+    qint64 m_bytesRead = 0;
+    QCryptographicHash m_hasher;
+};
+
+bool writeAllFd(int fd, const QByteArray &data, QString *error) {
+    qint64 off = 0;
+    while (off < data.size()) {
+        const ssize_t w = ::write(fd, data.constData() + off, static_cast<size_t>(data.size() - off));
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            if (error)
+                *error = QString::fromLocal8Bit(std::strerror(errno));
+            return false;
+        }
+        off += w;
+    }
+    return true;
+}
+
+int atomicRenameAt(int dirFd, const char *tmpName, const char *dstName, bool noOverwrite) {
+    if (!noOverwrite)
+        return ::renameat(dirFd, tmpName, dirFd, dstName);
+#if defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+    const long res = ::syscall(SYS_renameat2, dirFd, tmpName, dirFd, dstName, RENAME_NOREPLACE);
+    if (res == 0)
+        return 0;
+    if (errno != ENOSYS && errno != EINVAL)
+        return -1;
+#endif
+    // Fallback when renameat2/RENAME_NOREPLACE is unsupported on a filesystem:
+    // linkat fails atomically with EEXIST if dstName already exists.
+    if (::linkat(dirFd, tmpName, dirFd, dstName, 0) != 0)
+        return -1;
+    ::unlinkat(dirFd, tmpName, 0);
+    return 0;
 }
 
 } // namespace
@@ -138,17 +228,20 @@ QString SynologyClient::describeErrorCode(int code, bool isAuth) {
 void SynologyClient::configure(const QString &host, const QString &username, const QString &password,
                                bool verifyTls, const QString &pinnedCertSha256) {
     const QString normalized = normalizeHost(host);
-    if (normalized != m_baseUrl || username.trimmed() != m_username) {
+    const QString normPin = pinnedCertSha256.trimmed().toLower();
+    if (normalized != m_baseUrl || username.trimmed() != m_username
+        || verifyTls != m_verifyTls || normPin != m_pinnedCertSha256) {
         m_sid.clear();
         m_synoToken.clear();
         m_apis.clear();
         m_nam.setCookieJar(new QNetworkCookieJar(&m_nam));
+        m_nam.clearConnectionCache();
     }
     m_baseUrl = normalized;
     m_username = username.trimmed();
     m_password = password;
     m_verifyTls = verifyTls;
-    m_pinnedCertSha256 = pinnedCertSha256.trimmed().toLower();
+    m_pinnedCertSha256 = normPin;
     m_pendingCertSha256.clear();
     m_tlsPinMismatch = false;
     m_tlsPinConfirmationRequired = false;
@@ -207,6 +300,7 @@ void SynologyClient::clearSensitiveAuth() {
     m_password.fill(QChar('\0'));
     m_password.clear();
     m_nam.setCookieJar(new QNetworkCookieJar(&m_nam));
+    m_nam.clearConnectionCache();
 }
 
 QUrl SynologyClient::apiUrl(const QString &apiName, const QString &fallbackPath,
@@ -242,13 +336,24 @@ QNetworkRequest SynologyClient::makeRequest(const QUrl &url) const {
 }
 
 void SynologyClient::attachTlsPolicy(QNetworkReply *reply) {
-    // Enforce any saved certificate pin on EVERY completed TLS handshake, even
-    // when the presented certificate chains to a publicly trusted CA (where Qt
-    // does not emit sslErrors).
+    // Enforce certificate pinning on EVERY completed TLS handshake when
+    // verification is off — including when a certificate chains to a trusted CA
+    // (such as a local intercepting CA) where Qt never emits sslErrors.
     connect(reply, &QNetworkReply::encrypted, this, [this, reply]() {
-        if (m_verifyTls || m_pinnedCertSha256.isEmpty())
+        if (m_verifyTls)
             return;
         const QString sha256 = certSha256(reply->sslConfiguration().peerCertificate());
+        if (sha256.isEmpty()) {
+            m_tlsPinMismatch = true;
+            reply->abort();
+            return;
+        }
+        if (m_pinnedCertSha256.isEmpty()) {
+            m_pendingCertSha256 = sha256;
+            m_tlsPinConfirmationRequired = true;
+            reply->abort();
+            return;
+        }
         if (!matchesPinnedFingerprint(m_pinnedCertSha256, sha256)) {
             m_tlsPinMismatch = true;
             reply->abort();
@@ -655,11 +760,6 @@ void SynologyClient::createFolder(const QString &remotePath, std::function<void(
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
-            if (code == 1100 || code == 1101) {
-                if (callback)
-                    callback(true, {});
-                return;
-            }
             if (callback)
                 callback(false, describeErrorCode(code, false));
             return;
@@ -679,30 +779,22 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
         return;
     }
 
-    // Hash the exact file descriptor we are about to upload, then rewind so
-    // the uploaded bytes and recorded SHA-256 digest come from the same inode.
-    auto *file = new QFile();
-    if (!file->open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const QString err = QString::fromLocal8Bit(std::strerror(errno));
         ::close(fd);
-        const QString err = file->errorString();
-        delete file;
         if (callback)
             callback({false, 0, 0, {}, tr("Could not open local file: %1").arg(err)});
         return;
     }
 
-    QCryptographicHash hasher(QCryptographicHash::Sha256);
-    qint64 exactSize = 0;
-    while (!file->atEnd()) {
-        const QByteArray chunk = file->read(64 * 1024);
-        hasher.addData(chunk);
-        exactSize += chunk.size();
-    }
-    const QString exactSha = QString::fromLatin1(hasher.result().toHex()).toLower();
-    if (!file->seek(0)) {
-        delete file;
+    // Stream directly through HashingFileDevice so the recorded SHA-256 and
+    // size come from the exact single pass transmitted over the wire.
+    auto *hashingDevice = new HashingFileDevice(fd, static_cast<qint64>(st.st_size));
+    if (!hashingDevice->isValid()) {
+        delete hashingDevice;
         if (callback)
-            callback({false, 0, 0, {}, tr("Could not rewind local file for upload.")});
+            callback({false, 0, 0, {}, tr("Could not open local file: %1").arg(relativePath)});
         return;
     }
 
@@ -734,8 +826,8 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
     filePart.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/octet-stream"));
     filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
                        QStringLiteral("form-data; name=\"file\"; filename=\"%1\"").arg(sanitizeHeaderFilename(fileName)));
-    file->setParent(multiPart);
-    filePart.setBodyDevice(file);
+    hashingDevice->setParent(multiPart);
+    filePart.setBodyDevice(hashingDevice);
     multiPart->append(filePart);
 
     const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Upload"), QStringLiteral("entry.cgi"), {
@@ -750,7 +842,9 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
     multiPart->setParent(reply);
     attachTlsPolicy(reply);
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, localMtimeSecs, exactSize, exactSha, callback]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, hashingDevice, localMtimeSecs, callback]() {
+        const qint64 sentSize = hashingDevice->bytesTransferred();
+        const QString sentSha = hashingDevice->sha256Hex();
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
@@ -766,28 +860,76 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
         }
         const qint64 remoteMtime = localMtimeSecs > 0 ? localMtimeSecs : QDateTime::currentSecsSinceEpoch();
         if (callback)
-            callback({true, remoteMtime, exactSize, exactSha, {}});
+            callback({true, remoteMtime, sentSize, sentSha, {}});
     });
 }
 
-void SynologyClient::downloadFile(const QString &remotePath, const QString &localPath, qint64 remoteMtimeSecs,
+void SynologyClient::downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
+                                  qint64 remoteMtimeSecs, bool noOverwrite,
                                   std::function<void(const DownloadResult &result)> callback) {
-    const QFileInfo targetInfo(localPath);
-    if (!QDir().mkpath(targetInfo.absolutePath())) {
+    QString leafName;
+    QString dirErr;
+    const int parentFd = SyncStore::openContainedParentDir(localRootPath, relativePath, true, &leafName, &dirErr);
+    if (parentFd < 0) {
         if (callback)
-            callback({false, 0, {}, tr("Could not create local folder: %1").arg(targetInfo.absolutePath())});
+            callback({false, 0, {}, tr("Could not write local file: %1").arg(dirErr)});
         return;
     }
 
-    auto *saveFile = new QSaveFile(localPath);
-    saveFile->setDirectWriteFallback(false);
-    if (!saveFile->open(QIODevice::WriteOnly)) {
-        const QString err = saveFile->errorString();
-        delete saveFile;
+    const QByteArray leafUtf8 = leafName.toUtf8();
+    if (noOverwrite) {
+        struct stat existing{};
+        if (::fstatat(parentFd, leafUtf8.constData(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+            ::close(parentFd);
+            if (callback)
+                callback({false, 0, {}, tr("A local file already exists at this path; sync first to avoid overwriting it.")});
+            return;
+        }
+    }
+
+    const QByteArray tmpName = QStringLiteral(".omadrive.tmp.%1").arg(QRandomGenerator::global()->generate64()).toUtf8();
+    const int tmpFd = ::openat(parentFd, tmpName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (tmpFd < 0) {
+        const QString err = QString::fromLocal8Bit(std::strerror(errno));
+        ::close(parentFd);
         if (callback)
             callback({false, 0, {}, tr("Could not write local file: %1").arg(err)});
         return;
     }
+
+    struct DownloadState {
+        int parentFd = -1;
+        int tmpFd = -1;
+        QByteArray tmpName;
+        QByteArray leafUtf8;
+        bool writeFailed = false;
+        QString writeError;
+        bool isJsonErrorCandidate = false;
+        bool headerChecked = false;
+        QByteArray jsonBuffer;
+        QCryptographicHash hasher{QCryptographicHash::Sha256};
+        qint64 totalSize = 0;
+
+        void cleanup(bool unlinkTemp) {
+            if (tmpFd >= 0) {
+                ::close(tmpFd);
+                tmpFd = -1;
+            }
+            if (unlinkTemp && parentFd >= 0 && !tmpName.isEmpty())
+                ::unlinkat(parentFd, tmpName.constData(), 0);
+            if (parentFd >= 0) {
+                ::close(parentFd);
+                parentFd = -1;
+            }
+        }
+        ~DownloadState() { cleanup(true); }
+    };
+
+    auto st = std::make_shared<DownloadState>();
+    st->parentFd = parentFd;
+    st->tmpFd = tmpFd;
+    st->tmpName = tmpName;
+    st->leafUtf8 = leafUtf8;
 
     const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Download"), QStringLiteral("entry.cgi"), {
         {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Download")},
@@ -802,121 +944,125 @@ void SynologyClient::downloadFile(const QString &remotePath, const QString &loca
     QNetworkReply *reply = m_nam.get(req);
     attachTlsPolicy(reply);
 
-    auto writeFailed = std::make_shared<bool>(false);
-    auto isJsonErrorCandidate = std::make_shared<bool>(false);
-    auto headerChecked = std::make_shared<bool>(false);
-    auto jsonBuffer = std::make_shared<QByteArray>();
-    auto hasher = std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
-    auto totalSize = std::make_shared<qint64>(0);
-
-    auto checkHeaders = [reply, headerChecked, isJsonErrorCandidate]() {
-        if (*headerChecked)
+    auto checkHeaders = [reply, st]() {
+        if (st->headerChecked)
             return;
-        *headerChecked = true;
+        st->headerChecked = true;
         const QString contentType = reply->header(QNetworkRequest::ContentTypeHeader).toString().toLower();
         const QString disposition = QString::fromUtf8(reply->rawHeader("Content-Disposition")).toLower();
         if (contentType.contains(QLatin1String("application/json")) && !disposition.contains(QLatin1String("attachment")))
-            *isJsonErrorCandidate = true;
+            st->isJsonErrorCandidate = true;
     };
 
-    auto writeChunk = [saveFile, writeFailed, hasher, totalSize](const QByteArray &chunk) {
+    auto writeChunk = [st](const QByteArray &chunk) {
         if (chunk.isEmpty())
             return true;
-        if (saveFile->write(chunk) != chunk.size()) {
-            *writeFailed = true;
+        if (!writeAllFd(st->tmpFd, chunk, &st->writeError)) {
+            st->writeFailed = true;
             return false;
         }
-        hasher->addData(chunk);
-        *totalSize += chunk.size();
+        st->hasher.addData(chunk);
+        st->totalSize += chunk.size();
         return true;
     };
 
-    connect(reply, &QNetworkReply::readyRead, this, [reply, writeFailed, checkHeaders, isJsonErrorCandidate, jsonBuffer, writeChunk]() {
+    connect(reply, &QNetworkReply::readyRead, this, [reply, st, checkHeaders, writeChunk]() {
         checkHeaders();
-        if (*writeFailed)
+        if (st->writeFailed)
             return;
         const QByteArray chunk = reply->readAll();
-        if (*isJsonErrorCandidate && jsonBuffer->size() < 64 * 1024) {
-            jsonBuffer->append(chunk);
+        if (st->isJsonErrorCandidate && st->jsonBuffer.size() < 64 * 1024) {
+            st->jsonBuffer.append(chunk);
             return;
         }
-        if (!jsonBuffer->isEmpty()) {
-            if (!writeChunk(*jsonBuffer))
+        if (!st->jsonBuffer.isEmpty()) {
+            if (!writeChunk(st->jsonBuffer))
                 return;
-            jsonBuffer->clear();
-            *isJsonErrorCandidate = false;
+            st->jsonBuffer.clear();
+            st->isJsonErrorCandidate = false;
         }
         writeChunk(chunk);
     });
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, saveFile, writeFailed, checkHeaders, isJsonErrorCandidate, jsonBuffer, hasher, totalSize, writeChunk, localPath, remoteMtimeSecs, callback]() {
+            [this, reply, st, checkHeaders, writeChunk, remoteMtimeSecs, noOverwrite, callback]() {
         reply->deleteLater();
         checkHeaders();
         const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (reply->error() != QNetworkReply::NoError || *writeFailed || (httpStatus != 0 && httpStatus != 200)) {
-            const QString err = *writeFailed ? saveFile->errorString()
+        if (reply->error() != QNetworkReply::NoError || st->writeFailed || (httpStatus != 0 && httpStatus != 200)) {
+            const QString err = st->writeFailed ? st->writeError
                               : (reply->error() != QNetworkReply::NoError ? formatNetworkError(reply)
                                                                           : tr("Unexpected HTTP status %1.").arg(httpStatus));
-            saveFile->cancelWriting();
-            delete saveFile;
+            st->cleanup(true);
             if (callback)
                 callback({false, 0, {}, tr("Download failed: %1").arg(err)});
             return;
         }
 
         const QByteArray remaining = reply->readAll();
-        if (*isJsonErrorCandidate) {
-            jsonBuffer->append(remaining);
+        if (st->isJsonErrorCandidate) {
+            st->jsonBuffer.append(remaining);
             QJsonParseError parseErr;
-            const QJsonDocument doc = QJsonDocument::fromJson(*jsonBuffer, &parseErr);
+            const QJsonDocument doc = QJsonDocument::fromJson(st->jsonBuffer, &parseErr);
             if (parseErr.error == QJsonParseError::NoError && doc.isObject()
                 && doc.object().contains(QLatin1String("success"))
                 && !doc.object().value(QLatin1String("success")).toBool(true)) {
                 const int code = doc.object().value(QLatin1String("error")).toObject().value(QLatin1String("code")).toInt();
-                saveFile->cancelWriting();
-                delete saveFile;
+                st->cleanup(true);
                 if (callback)
                     callback({false, 0, {}, describeErrorCode(code, false)});
                 return;
             }
-            if (!writeChunk(*jsonBuffer)) {
-                const QString err = saveFile->errorString();
-                saveFile->cancelWriting();
-                delete saveFile;
+            if (!writeChunk(st->jsonBuffer)) {
+                const QString err = st->writeError;
+                st->cleanup(true);
                 if (callback)
                     callback({false, 0, {}, tr("Download failed: %1").arg(err)});
                 return;
             }
         } else if (!writeChunk(remaining)) {
-            const QString err = saveFile->errorString();
-            saveFile->cancelWriting();
-            delete saveFile;
+            const QString err = st->writeError;
+            st->cleanup(true);
             if (callback)
                 callback({false, 0, {}, tr("Download failed: %1").arg(err)});
             return;
         }
 
-        if (!saveFile->commit()) {
-            const QString err = saveFile->errorString();
-            delete saveFile;
+        if (remoteMtimeSecs > 0) {
+            struct timespec ts[2]{};
+            ts[0].tv_nsec = UTIME_OMIT;
+            ts[1].tv_sec = static_cast<time_t>(remoteMtimeSecs);
+            ts[1].tv_nsec = 0;
+            ::futimens(st->tmpFd, ts);
+        }
+
+        if (::fsync(st->tmpFd) != 0) {
+            const QString err = QString::fromLocal8Bit(std::strerror(errno));
+            st->cleanup(true);
             if (callback)
                 callback({false, 0, {}, tr("Could not finalize downloaded file: %1").arg(err)});
             return;
         }
-        delete saveFile;
 
-        if (remoteMtimeSecs > 0) {
-            QFile written(localPath);
-            if (written.open(QIODevice::ReadWrite | QIODevice::ExistingOnly)) {
-                written.setFileTime(QDateTime::fromSecsSinceEpoch(remoteMtimeSecs), QFileDevice::FileModificationTime);
-                written.close();
-            }
+        ::close(st->tmpFd);
+        st->tmpFd = -1;
+
+        if (atomicRenameAt(st->parentFd, st->tmpName.constData(), st->leafUtf8.constData(), noOverwrite) != 0) {
+            const int errNo = errno;
+            const QString err = (noOverwrite && errNo == EEXIST)
+                ? tr("A local file already exists at this path; sync first to avoid overwriting it.")
+                : QString::fromLocal8Bit(std::strerror(errNo));
+            st->cleanup(true);
+            if (callback)
+                callback({false, 0, {}, tr("Could not finalize downloaded file: %1").arg(err)});
+            return;
         }
 
-        const QString sha = QString::fromLatin1(hasher->result().toHex()).toLower();
+        const qint64 bytes = st->totalSize;
+        const QString sha = QString::fromLatin1(st->hasher.result().toHex()).toLower();
+        st->cleanup(false);
         if (callback)
-            callback({true, *totalSize, sha, {}});
+            callback({true, bytes, sha, {}});
     });
 }
 
@@ -966,7 +1112,9 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, std::function<
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
-            if (code == 408 || code == 900) {
+            // Only 408 means the path is already gone on the NAS; 900 is a
+            // real deletion failure and must never be treated as success.
+            if (code == 408) {
                 if (callback)
                     callback(true, {});
                 return;

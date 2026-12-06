@@ -79,6 +79,7 @@ struct ManifestBinding {
     QString username;
     QString localPath;
     QString remotePath;
+    quint64 rootDeviceId = 0;
 
     bool isEmpty() const { return host.isEmpty() && username.isEmpty() && localPath.isEmpty() && remotePath.isEmpty(); }
     bool matches(const ManifestBinding &other) const {
@@ -90,6 +91,12 @@ struct ManifestBinding {
 };
 
 using SyncManifest = QHash<QString, SyncEntry>;
+
+struct LocalScanResult {
+    SyncManifest entries;
+    bool complete = false;
+    QString error;
+};
 
 struct ActivityEvent {
     QString timestamp;

@@ -225,6 +225,12 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
         emit connectFinished(false);
         return;
     }
+    if (m_engine->isSyncing()) {
+        m_connectionError = tr("Wait for the current sync to finish before making this change.");
+        emit connectionChanged();
+        emit connectFinished(false);
+        return;
+    }
 
     m_connecting = true;
     m_connectionError.clear();
@@ -272,14 +278,19 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
             m_pendingCertSha256.clear();
             m_pendingCertHost.clear();
 
+            QStringList rescuedPaths;
             if (identityChanged && !m_tasks.isEmpty()) {
                 // Changing NAS or DSM account must never apply old baselines to
-                // the new server: pause existing tasks and clear stale history.
+                // the new server: pause existing tasks and retire stale history
+                // while preserving any unuploaded FUSE cache files.
                 m_mount->unmountAll();
                 m_syncQueue.clear();
                 for (SyncTask &t : m_tasks) {
+                    const SyncManifest oldManifest = m_store.loadManifest(t.id);
+                    const QString rescued = m_store.retireTaskCache(t.id, oldManifest);
+                    if (!rescued.isEmpty())
+                        rescuedPaths.append(rescued);
                     m_store.removeManifest(t.id);
-                    m_store.removeTaskCache(t.id);
                     t.paused = true;
                     t.lastStatus = QStringLiteral("paused");
                 }
@@ -297,9 +308,14 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
             pw.fill(QChar('\0'));
             m_connectionError.clear();
             emit connectionChanged();
-            setNotice(identityChanged
-                          ? tr("Connected to %1. Existing sync folders were paused with a fresh baseline.").arg(normHost)
-                          : tr("Connected to %1").arg(normHost));
+            if (identityChanged) {
+                setNotice(!rescuedPaths.isEmpty()
+                              ? tr("Connected to %1. Existing sync folders were paused and unuploaded cache files were preserved in %2.")
+                                    .arg(normHost, rescuedPaths.first())
+                              : tr("Connected to %1. Existing sync folders were paused with a fresh baseline.").arg(normHost));
+            } else {
+                setNotice(tr("Connected to %1").arg(normHost));
+            }
             reconcileMounts();
             updateRemoteTimer();
             emit connectFinished(true);
@@ -362,6 +378,10 @@ void Backend::addOrUpdateTask(const QString &id, const QString &name, const QStr
         ignores = SyncTask::defaultIgnorePatterns();
 
     const int existing = id.isEmpty() ? -1 : findTaskIndex(id);
+    if (existing >= 0 && m_engine->isSyncing()) {
+        setError(tr("Wait for the current sync to finish before making this change."));
+        return;
+    }
     SyncTask task = existing >= 0 ? m_tasks.at(existing) : SyncTask{};
     const bool endpointsChanged = existing >= 0
         && (QDir::cleanPath(task.localPath) != cleanLocal
@@ -382,13 +402,16 @@ void Backend::addOrUpdateTask(const QString &id, const QString &name, const QStr
     task.cacheQuotaMB = qMax(0, cacheQuotaMB);
     task.ignorePatterns = ignores;
 
+    QString rescuedPath;
     if (endpointsChanged) {
         // Relinking a task to a different local/remote path must start with a
         // clean baseline so prior deletions/uploads cannot leak across folders.
+        // Preserve any unuploaded FUSE cache files rather than deleting them.
         m_mount->unmountTask(task.id);
         m_syncQueue.removeAll(task.id);
+        const SyncManifest oldManifest = m_store.loadManifest(task.id);
+        rescuedPath = m_store.retireTaskCache(task.id, oldManifest);
         m_store.removeManifest(task.id);
-        m_store.removeTaskCache(task.id);
         task.lastStatus = QStringLiteral("idle");
         task.lastError.clear();
     }
@@ -408,7 +431,10 @@ void Backend::addOrUpdateTask(const QString &id, const QString &name, const QStr
     m_engine->watchTasks(m_tasks);
     reconcileMounts();
     updateRemoteTimer();
-    setNotice(existing >= 0 ? tr("Updated %1").arg(task.name) : tr("Added %1").arg(task.name));
+    if (!rescuedPath.isEmpty())
+        setNotice(tr("Updated %1 (unuploaded cache preserved in %2)").arg(task.name, rescuedPath));
+    else
+        setNotice(existing >= 0 ? tr("Updated %1").arg(task.name) : tr("Added %1").arg(task.name));
 
     if (connected() && !task.paused)
         syncTaskById(task.id);
@@ -418,10 +444,16 @@ void Backend::removeTask(const QString &id) {
     const int idx = findTaskIndex(id);
     if (idx < 0)
         return;
+    if (m_engine->isSyncing()) {
+        setError(tr("Wait for the current sync to finish before making this change."));
+        return;
+    }
 
     const QString name = m_tasks.at(idx).name;
     m_mount->unmountTask(id);
     m_syncQueue.removeAll(id);
+    const SyncManifest oldManifest = m_store.loadManifest(id);
+    const QString rescuedPath = m_store.retireTaskCache(id, oldManifest);
     m_store.removeManifest(id);
     m_tasks.removeAt(idx);
 
@@ -436,7 +468,10 @@ void Backend::removeTask(const QString &id) {
     rebuildSelectedFiles();
     m_engine->watchTasks(m_tasks);
     updateRemoteTimer();
-    setNotice(tr("Removed sync folder %1 (files kept on disk)").arg(name));
+    if (!rescuedPath.isEmpty())
+        setNotice(tr("Removed sync folder %1 (unuploaded cache preserved in %2)").arg(name, rescuedPath));
+    else
+        setNotice(tr("Removed sync folder %1 (files kept on disk)").arg(name));
 }
 
 void Backend::syncNow() {
@@ -480,7 +515,7 @@ void Backend::syncTaskById(const QString &id) {
 }
 
 void Backend::drainSyncQueue() {
-    if (m_engine->isSyncing() || m_syncQueue.isEmpty())
+    if (m_engine->isSyncing() || m_connecting || m_syncQueue.isEmpty())
         return;
 
     const QString nextId = m_syncQueue.takeFirst();

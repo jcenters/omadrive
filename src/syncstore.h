@@ -25,7 +25,11 @@ public:
     bool saveManifest(const QString &taskId, const SyncManifest &manifest,
                       const ManifestBinding &binding = {}, QString *error = nullptr) const;
     void removeManifest(const QString &taskId) const;
-    void removeTaskCache(const QString &taskId) const;
+    // Safely retires a task's FUSE cache: cleanly-synced files are removed,
+    // while any unuploaded/modified/untracked files are moved into a private
+    // recovery directory instead of being deleted. Returns recovery dir path
+    // if any files were rescued, or empty string if cache was clean.
+    QString retireTaskCache(const QString &taskId, const SyncManifest &manifest) const;
 
     QList<ActivityEvent> loadActivity(int maxCount = 200) const;
     bool saveActivity(const QList<ActivityEvent> &events, QString *error = nullptr) const;
@@ -34,14 +38,19 @@ public:
     static bool isSafeLocalSyncRoot(const QString &localPath, QString *reason = nullptr);
     static bool isSafeRelativePath(const QString &relativePath);
     static QString resolveContainedPath(const QString &rootPath, const QString &relativePath);
-    // Opens a regular file inside rootPath via step-by-step openat(O_NOFOLLOW)
-    // from an O_DIRECTORY root fd, preventing TOCTOU symlink escapes.
-    // Returns a valid file descriptor (caller closes) or -1 on failure.
+    static quint64 deviceIdForPath(const QString &path);
+    // Descriptor-anchored containment helpers (openat + O_NOFOLLOW).
     static int openContainedReadOnly(const QString &rootPath, const QString &relativePath, QString *error = nullptr);
+    static int openContainedParentDir(const QString &rootPath, const QString &relativePath, bool createParents,
+                                      QString *leafNameOut, QString *error = nullptr);
+    static bool createContainedDir(const QString &rootPath, const QString &relativePath, QString *error = nullptr);
+    static bool removeContained(const QString &rootPath, const QString &relativePath, bool isDir, QString *error = nullptr);
+    static bool copyContainedFileAtomically(const QString &rootPath, const QString &srcRelPath,
+                                            const QString &dstRelPath, QString *error = nullptr);
     static QString sha256ContainedFile(const QString &rootPath, const QString &relativePath, qint64 *sizeOut = nullptr);
     static bool ensurePrivateDir(const QString &path);
     static bool isIgnored(const QString &relativePath, const QStringList &patterns);
-    static SyncManifest scanLocalDirectory(const QString &rootPath, const QStringList &ignorePatterns);
+    static LocalScanResult scanLocalDirectory(const QString &rootPath, const QStringList &ignorePatterns);
     static SyncStats computeStats(const SyncManifest &manifest);
 
 private:

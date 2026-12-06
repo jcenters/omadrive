@@ -94,8 +94,10 @@ signals:
     void activityLogged(const ActivityEvent &event);
 
 private:
-    ManifestBinding bindingForTask(const SyncTask &task) const;
-    void executeActions(const SyncTask &task, const ManifestBinding &binding,
+    ManifestBinding bindingForTask(const SyncTask &task, const QString &rootPath) const;
+    bool offloadFileLocked(const SyncTask &task, const QString &relativePath, QString *error);
+    int runAutoOffloadLocked(const SyncTask &task, qint64 nowEpochSecs = 0);
+    void executeActions(const SyncTask &task, const ManifestBinding &binding, quint64 generation,
                         const QList<SyncAction> &actions, int index,
                         SyncManifest manifest, SyncSummary summary,
                         std::shared_ptr<QEventLoopLocker> locker,
@@ -110,6 +112,7 @@ private:
     SyncStore *m_store = nullptr;
     RemoteClient *m_client = nullptr;
     bool m_syncing = false;
+    quint64 m_syncGeneration = 0;
     QString m_currentTaskId;
     QString m_currentFile;
     int m_completedSteps = 0;

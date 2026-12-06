@@ -153,7 +153,7 @@ int omadrive_getattr(const char *path, struct stat *stbuf, struct fuse_file_info
     const QString prefix = rel + QLatin1Char('/');
     for (auto it = s->manifest.begin(); it != s->manifest.end(); ++it) {
         if (it.key().startsWith(prefix)) {
-            stbuf->st_mode = S_IFDIR | 0755;
+            stbuf->st_mode = S_IFDIR | 0700;
             stbuf->st_nlink = 2;
             stbuf->st_uid = getuid();
             stbuf->st_gid = getgid();
@@ -170,13 +170,16 @@ int omadrive_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t,
     if (!s)
         return -EIO;
 
+    const QString rel = relFromFusePath(path);
+    const QByteArray dirPath = cachePathFor(s, rel);
+    if (dirPath.isEmpty())
+        return -EACCES;
+
     filler(buf, ".", nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
     filler(buf, "..", nullptr, 0, static_cast<fuse_fill_dir_flags>(0));
 
-    const QString rel = relFromFusePath(path);
     QSet<QString> seen;
-
-    const QDir cacheDir(QString::fromUtf8(cachePathFor(s, rel)));
+    const QDir cacheDir(QString::fromUtf8(dirPath));
     if (cacheDir.exists()) {
         for (const QString &name : cacheDir.entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot)) {
             seen.insert(name);
@@ -283,9 +286,20 @@ int omadrive_truncate(const char *path, off_t size, struct fuse_file_info *fi) {
         return -EIO;
     if (fi && fi->fh)
         return ::ftruncate(static_cast<int>(fi->fh), size) < 0 ? -errno : 0;
-    const QByteArray local = cachePathFor(s, relFromFusePath(path));
+    const QString rel = relFromFusePath(path);
+    const QByteArray local = cachePathFor(s, rel);
     if (local.isEmpty())
         return -EACCES;
+    struct stat st{};
+    if (::lstat(local.constData(), &st) != 0 && errno == ENOENT) {
+        bool inManifest = false;
+        {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            inManifest = s->manifest.contains(rel) && !s->manifest.value(rel).isDir;
+        }
+        if (inManifest && !hydrateBlocking(s, rel))
+            return -EIO;
+    }
     const int fd = ::open(local.constData(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0)
         return -errno;
@@ -320,8 +334,14 @@ int omadrive_unlink(const char *path) {
     const QByteArray local = cachePathFor(s, rel);
     if (local.isEmpty())
         return -EACCES;
-    if (::unlink(local.constData()) < 0 && errno != ENOENT)
-        return -errno;
+    if (::unlink(local.constData()) < 0) {
+        if (errno != ENOENT)
+            return -errno;
+        std::lock_guard<std::mutex> lock(s->mutex);
+        if (s->manifest.contains(rel) && !s->manifest.value(rel).isDir)
+            return -EOPNOTSUPP;
+        return -ENOENT;
+    }
     notifyLocalWrite(s, rel);
     return 0;
 }
@@ -334,8 +354,19 @@ int omadrive_rmdir(const char *path) {
     const QByteArray local = cachePathFor(s, rel);
     if (local.isEmpty())
         return -EACCES;
-    if (::rmdir(local.constData()) < 0 && errno != ENOENT)
-        return -errno;
+    if (::rmdir(local.constData()) < 0) {
+        if (errno != ENOENT)
+            return -errno;
+        std::lock_guard<std::mutex> lock(s->mutex);
+        const QString prefix = rel + QLatin1Char('/');
+        for (auto it = s->manifest.begin(); it != s->manifest.end(); ++it) {
+            if (it.key().startsWith(prefix))
+                return -ENOTEMPTY;
+        }
+        if (s->manifest.contains(rel) && s->manifest.value(rel).isDir)
+            return -EOPNOTSUPP;
+        return -ENOENT;
+    }
     notifyLocalWrite(s, rel);
     return 0;
 }
@@ -352,6 +383,34 @@ int omadrive_rename(const char *from, const char *to, unsigned int flags) {
     const QByteArray dst = cachePathFor(s, relTo);
     if (src.isEmpty() || dst.isEmpty())
         return -EACCES;
+    struct stat st{};
+    if (::lstat(src.constData(), &st) != 0) {
+        if (errno != ENOENT)
+            return -errno;
+        bool onlineFile = false;
+        bool manifestDir = false;
+        {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            if (s->manifest.contains(relFrom)) {
+                onlineFile = !s->manifest.value(relFrom).isDir;
+                manifestDir = s->manifest.value(relFrom).isDir;
+            } else {
+                const QString prefix = relFrom + QLatin1Char('/');
+                for (auto it = s->manifest.begin(); it != s->manifest.end(); ++it) {
+                    if (it.key().startsWith(prefix)) {
+                        manifestDir = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (manifestDir)
+            return -EOPNOTSUPP;
+        if (!onlineFile)
+            return -ENOENT;
+        if (!hydrateBlocking(s, relFrom))
+            return -EIO;
+    }
     SyncStore::ensurePrivateDir(QFileInfo(QString::fromUtf8(dst)).absolutePath());
     if (::rename(src.constData(), dst.constData()) < 0)
         return -errno;

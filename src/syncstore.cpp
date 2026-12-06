@@ -1,21 +1,112 @@
 #include "syncstore.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
-#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QUuid>
 #include <cerrno>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+namespace {
+
+bool scanDirFd(int dirFd, const QString &relPrefix, const QStringList &ignorePatterns,
+               SyncManifest *entries, QString *error) {
+    const int dupFd = ::fcntl(dirFd, F_DUPFD_CLOEXEC, 0);
+    if (dupFd < 0) {
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(errno));
+        return false;
+    }
+    DIR *dir = ::fdopendir(dupFd);
+    if (!dir) {
+        const int err = errno;
+        ::close(dupFd);
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(err));
+        return false;
+    }
+
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = ::readdir(dir);
+        if (!ent) {
+            if (errno != 0) {
+                const int err = errno;
+                ::closedir(dir);
+                if (error)
+                    *error = QString::fromLocal8Bit(std::strerror(err));
+                return false;
+            }
+            break;
+        }
+
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0)
+            continue;
+
+        const QString name = QString::fromUtf8(ent->d_name);
+        const QString rel = relPrefix.isEmpty() ? name : (relPrefix + QLatin1Char('/') + name);
+        if (SyncStore::isIgnored(rel, ignorePatterns))
+            continue;
+
+        struct stat st{};
+        if (::fstatat(dirFd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            const int err = errno;
+            ::closedir(dir);
+            if (error)
+                *error = QStringLiteral("%1: %2").arg(rel, QString::fromLocal8Bit(std::strerror(err)));
+            return false;
+        }
+
+        if (S_ISLNK(st.st_mode))
+            continue;
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode))
+            continue;
+
+        SyncEntry entry;
+        entry.relativePath = rel;
+        entry.isDir = S_ISDIR(st.st_mode);
+        entry.size = entry.isDir ? 0 : static_cast<qint64>(st.st_size);
+        entry.localMtime = static_cast<qint64>(st.st_mtim.tv_sec);
+        entry.state = HydrationState::Hydrated;
+        const qint64 atime = static_cast<qint64>(st.st_atim.tv_sec);
+        entry.lastAccessedAt = atime > 0 ? atime : entry.localMtime;
+        entries->insert(rel, entry);
+
+        if (entry.isDir) {
+            const int childFd = ::openat(dirFd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (childFd < 0) {
+                const int err = errno;
+                ::closedir(dir);
+                if (error)
+                    *error = QStringLiteral("%1: %2").arg(rel, QString::fromLocal8Bit(std::strerror(err)));
+                return false;
+            }
+            const bool ok = scanDirFd(childFd, rel, ignorePatterns, entries, error);
+            ::close(childFd);
+            if (!ok) {
+                ::closedir(dir);
+                return false;
+            }
+        }
+    }
+
+    ::closedir(dir);
+    return true;
+}
+
+} // namespace
 
 QString syncDirectionToString(SyncDirection dir) {
     switch (dir) {
@@ -78,9 +169,11 @@ HydrationState hydrationStateFromString(const QString &value) {
 }
 
 QString normalizeRemotePath(const QString &path) {
-    QString clean = path.trimmed();
-    if (clean.isEmpty())
+    // Preserve exact filename whitespace (do not .trimmed()!) so distinct Linux
+    // filenames like "note" and "note " never collide onto one NAS file.
+    if (path.isEmpty())
         return QStringLiteral("/");
+    QString clean = path;
     clean.replace(QLatin1Char('\\'), QLatin1Char('/'));
     if (!clean.startsWith(QLatin1Char('/')))
         clean.prepend(QLatin1Char('/'));
@@ -224,6 +317,7 @@ QJsonObject ManifestBinding::toJson() const {
         {QStringLiteral("username"), username},
         {QStringLiteral("localPath"), localPath},
         {QStringLiteral("remotePath"), remotePath},
+        {QStringLiteral("rootDeviceId"), static_cast<qint64>(rootDeviceId)},
     };
 }
 
@@ -233,6 +327,7 @@ ManifestBinding ManifestBinding::fromJson(const QJsonObject &obj) {
     b.username = obj.value(QStringLiteral("username")).toString();
     b.localPath = obj.value(QStringLiteral("localPath")).toString();
     b.remotePath = obj.value(QStringLiteral("remotePath")).toString();
+    b.rootDeviceId = static_cast<quint64>(qMax<qint64>(0, obj.value(QStringLiteral("rootDeviceId")).toInteger(0)));
     return b;
 }
 
@@ -290,8 +385,8 @@ bool SyncStore::isSafeLocalSyncRoot(const QString &localPath, QString *reason) {
         ? home
         : QFileInfo(home).canonicalFilePath();
 
-    // Resolve the nearest existing ancestor's canonical path so indirect
-    // symlinks (e.g. ~/link_to_ssh/sub) cannot bypass sensitive-path guards.
+    // Resolve nearest existing ancestor's canonical path so indirect symlinks
+    // cannot bypass sensitive-path guards.
     QString canonicalTarget = clean;
     {
         QString probe = clean;
@@ -345,15 +440,29 @@ bool SyncStore::isSafeLocalSyncRoot(const QString &localPath, QString *reason) {
         sensitivePaths.append(home + suffix);
         sensitivePaths.append(canonicalHome + suffix);
     }
+
+    auto overlaps = [](const QString &a, const QString &b) {
+        return a == b || a.startsWith(b + QLatin1Char('/')) || b.startsWith(a + QLatin1Char('/'));
+    };
+
+    // Reject both descendants AND ancestors of protected directories (e.g.
+    // ~/.local or ~/.local/share which would recursively upload keyrings).
     for (const QString &sensitive : sensitivePaths) {
-        if (clean == sensitive || clean.startsWith(sensitive + QLatin1Char('/'))
-            || canonicalTarget == sensitive || canonicalTarget.startsWith(sensitive + QLatin1Char('/'))) {
+        if (overlaps(clean, sensitive) || overlaps(canonicalTarget, sensitive)) {
             if (reason)
-                *reason = QStringLiteral("Refusing to sync sensitive configuration or key directory.");
+                *reason = QStringLiteral("Refusing to sync or encompass sensitive configuration or key directories.");
             return false;
         }
     }
     return true;
+}
+
+quint64 SyncStore::deviceIdForPath(const QString &path) {
+    struct stat st{};
+    const QByteArray utf8 = QDir::cleanPath(path).toUtf8();
+    if (::stat(utf8.constData(), &st) != 0)
+        return 0;
+    return static_cast<quint64>(st.st_dev);
 }
 
 QString SyncStore::cacheDirForTask(const QString &taskId) const {
@@ -378,8 +487,10 @@ bool SyncStore::ensurePrivateDir(const QString &path) {
 bool SyncStore::isSafeRelativePath(const QString &relativePath) {
     if (relativePath.isEmpty())
         return false;
-    if (relativePath.contains(QChar('\0')) || relativePath.contains(QLatin1Char('\\')))
+    if (relativePath.contains(QChar('\0')) || relativePath.contains(QLatin1Char('\\'))
+        || relativePath.contains(QLatin1Char('\r')) || relativePath.contains(QLatin1Char('\n'))) {
         return false;
+    }
     if (relativePath.startsWith(QLatin1Char('/')) || relativePath.endsWith(QLatin1Char('/')))
         return false;
 
@@ -401,7 +512,6 @@ QString SyncStore::resolveContainedPath(const QString &rootPath, const QString &
     if (!candidate.startsWith(requiredPrefix))
         return {};
 
-    // Reject symlink escapes along any existing ancestor inside rootPath.
     QString current = cleanRoot;
     const QStringList parts = relativePath.split(QLatin1Char('/'));
     for (const QString &part : parts) {
@@ -413,7 +523,8 @@ QString SyncStore::resolveContainedPath(const QString &rootPath, const QString &
     return candidate;
 }
 
-int SyncStore::openContainedReadOnly(const QString &rootPath, const QString &relativePath, QString *error) {
+int SyncStore::openContainedParentDir(const QString &rootPath, const QString &relativePath, bool createParents,
+                                      QString *leafNameOut, QString *error) {
     if (rootPath.isEmpty() || !isSafeRelativePath(relativePath)) {
         if (error)
             *error = QStringLiteral("Rejected unsafe path.");
@@ -431,6 +542,15 @@ int SyncStore::openContainedReadOnly(const QString &rootPath, const QString &rel
     const QStringList parts = relativePath.split(QLatin1Char('/'));
     for (int i = 0; i + 1 < parts.size(); ++i) {
         const QByteArray seg = parts.at(i).toUtf8();
+        if (createParents) {
+            if (::mkdirat(dirFd, seg.constData(), 0700) != 0 && errno != EEXIST) {
+                const int err = errno;
+                ::close(dirFd);
+                if (error)
+                    *error = QString::fromLocal8Bit(std::strerror(err));
+                return -1;
+            }
+        }
         const int nextFd = ::openat(dirFd, seg.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         ::close(dirFd);
         if (nextFd < 0) {
@@ -441,9 +561,20 @@ int SyncStore::openContainedReadOnly(const QString &rootPath, const QString &rel
         dirFd = nextFd;
     }
 
-    const QByteArray leaf = parts.last().toUtf8();
-    const int fileFd = ::openat(dirFd, leaf.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    ::close(dirFd);
+    if (leafNameOut)
+        *leafNameOut = parts.last();
+    return dirFd;
+}
+
+int SyncStore::openContainedReadOnly(const QString &rootPath, const QString &relativePath, QString *error) {
+    QString leaf;
+    const int parentFd = openContainedParentDir(rootPath, relativePath, false, &leaf, error);
+    if (parentFd < 0)
+        return -1;
+
+    const QByteArray leafUtf8 = leaf.toUtf8();
+    const int fileFd = ::openat(parentFd, leafUtf8.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    ::close(parentFd);
     if (fileFd < 0) {
         if (error)
             *error = QString::fromLocal8Bit(std::strerror(errno));
@@ -458,6 +589,152 @@ int SyncStore::openContainedReadOnly(const QString &rootPath, const QString &rel
         return -1;
     }
     return fileFd;
+}
+
+bool SyncStore::createContainedDir(const QString &rootPath, const QString &relativePath, QString *error) {
+    QString leaf;
+    const int parentFd = openContainedParentDir(rootPath, relativePath, true, &leaf, error);
+    if (parentFd < 0)
+        return false;
+
+    const QByteArray leafUtf8 = leaf.toUtf8();
+    const int res = ::mkdirat(parentFd, leafUtf8.constData(), 0755);
+    const int err = errno;
+    if (res != 0 && err != EEXIST) {
+        ::close(parentFd);
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(err));
+        return false;
+    }
+    // Verify the target is a real directory, not a symlink.
+    struct stat st{};
+    const bool ok = (::fstatat(parentFd, leafUtf8.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode));
+    ::close(parentFd);
+    if (!ok && error)
+        *error = QStringLiteral("Target is not a directory.");
+    return ok;
+}
+
+bool SyncStore::removeContained(const QString &rootPath, const QString &relativePath, bool isDir, QString *error) {
+    QString leaf;
+    const int parentFd = openContainedParentDir(rootPath, relativePath, false, &leaf, error);
+    if (parentFd < 0)
+        return false;
+
+    const QByteArray leafUtf8 = leaf.toUtf8();
+    struct stat st{};
+    if (::fstatat(parentFd, leafUtf8.constData(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        const int err = errno;
+        ::close(parentFd);
+        if (err == ENOENT)
+            return true;
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(err));
+        return false;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        ::close(parentFd);
+        if (error)
+            *error = QStringLiteral("Refusing to remove symbolic link.");
+        return false;
+    }
+
+    if (isDir) {
+        // Non-recursive directory removal: preserve non-empty directories that
+        // still contain ignored or untracked children.
+        const int res = ::unlinkat(parentFd, leafUtf8.constData(), AT_REMOVEDIR);
+        const int err = errno;
+        ::close(parentFd);
+        if (res == 0 || err == ENOENT || err == ENOTEMPTY || err == EEXIST)
+            return true;
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(err));
+        return false;
+    }
+
+    const int res = ::unlinkat(parentFd, leafUtf8.constData(), 0);
+    const int err = errno;
+    ::close(parentFd);
+    if (res == 0 || err == ENOENT)
+        return true;
+    if (error)
+        *error = QString::fromLocal8Bit(std::strerror(err));
+    return false;
+}
+
+bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QString &srcRelPath,
+                                            const QString &dstRelPath, QString *error) {
+    const int srcFd = openContainedReadOnly(rootPath, srcRelPath, error);
+    if (srcFd < 0)
+        return false;
+
+    QString dstLeaf;
+    const int dstParentFd = openContainedParentDir(rootPath, dstRelPath, true, &dstLeaf, error);
+    if (dstParentFd < 0) {
+        ::close(srcFd);
+        return false;
+    }
+
+    const QByteArray tmpName = QStringLiteral(".omadrive.tmp.%1").arg(QRandomGenerator::global()->generate64()).toUtf8();
+    const int dstFd = ::openat(dstParentFd, tmpName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (dstFd < 0) {
+        const int err = errno;
+        ::close(srcFd);
+        ::close(dstParentFd);
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(err));
+        return false;
+    }
+
+    char buf[64 * 1024];
+    bool ok = true;
+    for (;;) {
+        const ssize_t n = ::read(srcFd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (error)
+                *error = QString::fromLocal8Bit(std::strerror(errno));
+            ok = false;
+            break;
+        }
+        if (n == 0)
+            break;
+        ssize_t written = 0;
+        while (written < n) {
+            const ssize_t w = ::write(dstFd, buf + written, static_cast<size_t>(n - written));
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                if (error)
+                    *error = QString::fromLocal8Bit(std::strerror(errno));
+                ok = false;
+                break;
+            }
+            written += w;
+        }
+        if (!ok)
+            break;
+    }
+
+    if (ok && ::fsync(dstFd) != 0) {
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(errno));
+        ok = false;
+    }
+    ::close(srcFd);
+    ::close(dstFd);
+
+    const QByteArray dstLeafUtf8 = dstLeaf.toUtf8();
+    if (!ok || ::renameat(dstParentFd, tmpName.constData(), dstParentFd, dstLeafUtf8.constData()) != 0) {
+        if (ok && error)
+            *error = QString::fromLocal8Bit(std::strerror(errno));
+        ::unlinkat(dstParentFd, tmpName.constData(), 0);
+        ::close(dstParentFd);
+        return false;
+    }
+    ::close(dstParentFd);
+    return true;
 }
 
 QString SyncStore::sha256ContainedFile(const QString &rootPath, const QString &relativePath, qint64 *sizeOut) {
@@ -624,17 +901,56 @@ bool SyncStore::saveManifest(const QString &taskId, const SyncManifest &manifest
 void SyncStore::removeManifest(const QString &taskId) const {
     if (!isSafeTaskId(taskId))
         return;
+    // Acquire the task lock before removing state and never manually unlink
+    // the .lock file so another process holding it cannot be bypassed.
+    auto lock = lockTask(taskId, 2000);
     QFile::remove(QDir(m_configDir).filePath(QStringLiteral("state/%1.json").arg(taskId)));
-    QFile::remove(QDir(m_configDir).filePath(QStringLiteral("state/%1.lock").arg(taskId)));
 }
 
-void SyncStore::removeTaskCache(const QString &taskId) const {
+QString SyncStore::retireTaskCache(const QString &taskId, const SyncManifest &manifest) const {
     const QString cache = cacheDirForTask(taskId);
-    if (cache.isEmpty())
-        return;
-    QDir dir(cache);
-    if (dir.exists())
-        dir.removeRecursively();
+    if (cache.isEmpty() || !QDir(cache).exists())
+        return {};
+
+    const LocalScanResult scanned = scanLocalDirectory(cache, {});
+    bool hasUnsynced = !scanned.complete;
+    if (!hasUnsynced) {
+        for (auto it = scanned.entries.begin(); it != scanned.entries.end(); ++it) {
+            if (it.value().isDir)
+                continue;
+            if (!manifest.contains(it.key())) {
+                hasUnsynced = true;
+                break;
+            }
+            const SyncEntry &base = manifest.value(it.key());
+            if (base.contentSha256.isEmpty()) {
+                hasUnsynced = true;
+                break;
+            }
+            qint64 diskSize = 0;
+            const QString diskSha = sha256ContainedFile(cache, it.key(), &diskSize);
+            if (diskSha.isEmpty() || diskSize != base.size || diskSha != base.contentSha256) {
+                hasUnsynced = true;
+                break;
+            }
+        }
+    }
+
+    if (!hasUnsynced) {
+        QDir(cache).removeRecursively();
+        return {};
+    }
+
+    // Preserve the entire cache directory intact in a private recovery folder
+    // so zero unuploaded FUSE edits can ever be lost.
+    const QString stamp = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    const QString recoveryRoot = QDir(m_configDir).filePath(QStringLiteral("recovered"));
+    if (!ensurePrivateDir(recoveryRoot))
+        return cache;
+    const QString dest = QDir(recoveryRoot).filePath(QStringLiteral("%1-%2").arg(taskId, stamp));
+    if (QDir().rename(cache, dest))
+        return dest;
+    return cache;
 }
 
 QList<ActivityEvent> SyncStore::loadActivity(int maxCount) const {
@@ -686,34 +1002,19 @@ bool SyncStore::isIgnored(const QString &relativePath, const QStringList &patter
     return false;
 }
 
-SyncManifest SyncStore::scanLocalDirectory(const QString &rootPath, const QStringList &ignorePatterns) {
-    SyncManifest manifest;
-    QDir root(rootPath);
-    if (!root.exists())
-        return manifest;
-
-    QDirIterator it(rootPath, QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        it.next();
-        const QFileInfo info = it.fileInfo();
-        if (info.isSymLink())
-            continue;
-
-        const QString rel = root.relativeFilePath(info.absoluteFilePath());
-        if (isIgnored(rel, ignorePatterns))
-            continue;
-
-        SyncEntry entry;
-        entry.relativePath = rel;
-        entry.isDir = info.isDir();
-        entry.size = entry.isDir ? 0 : info.size();
-        entry.localMtime = info.lastModified().toSecsSinceEpoch();
-        entry.state = HydrationState::Hydrated;
-        const qint64 atime = info.lastRead().toSecsSinceEpoch();
-        entry.lastAccessedAt = atime > 0 ? atime : entry.localMtime;
-        manifest.insert(rel, entry);
+LocalScanResult SyncStore::scanLocalDirectory(const QString &rootPath, const QStringList &ignorePatterns) {
+    LocalScanResult result;
+    const QByteArray rootUtf8 = QDir::cleanPath(rootPath).toUtf8();
+    const int rootFd = ::open(rootUtf8.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (rootFd < 0) {
+        result.complete = false;
+        result.error = QString::fromLocal8Bit(std::strerror(errno));
+        return result;
     }
-    return manifest;
+
+    result.complete = scanDirFd(rootFd, {}, ignorePatterns, &result.entries, &result.error);
+    ::close(rootFd);
+    return result;
 }
 
 SyncStats SyncStore::computeStats(const SyncManifest &manifest) {

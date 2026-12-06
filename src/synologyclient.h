@@ -55,7 +55,8 @@ public:
                               std::function<void(bool ok, const QString &error)> callback) = 0;
     virtual void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
                             qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) = 0;
-    virtual void downloadFile(const QString &remotePath, const QString &localPath, qint64 remoteMtimeSecs,
+    virtual void downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
+                              qint64 remoteMtimeSecs, bool noOverwrite,
                               std::function<void(const DownloadResult &result)> callback) = 0;
     virtual void deletePath(const QString &remotePath, bool isDir,
                             std::function<void(bool ok, const QString &error)> callback) = 0;
@@ -89,7 +90,8 @@ public:
                       std::function<void(bool ok, const QString &error)> callback) override;
     void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
                     qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) override;
-    void downloadFile(const QString &remotePath, const QString &localPath, qint64 remoteMtimeSecs,
+    void downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
+                      qint64 remoteMtimeSecs, bool noOverwrite,
                       std::function<void(const DownloadResult &result)> callback) override;
     void deletePath(const QString &remotePath, bool isDir,
                     std::function<void(bool ok, const QString &error)> callback) override;
