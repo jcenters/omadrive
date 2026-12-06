@@ -227,7 +227,8 @@ int omadrive_open(const char *path, struct fuse_file_info *fi) {
             return -EIO;
     }
 
-    const int fd = ::open(local.constData(), fi->flags | O_NOFOLLOW);
+    const int openFlags = static_cast<int>(static_cast<unsigned int>(fi->flags) | static_cast<unsigned int>(O_NOFOLLOW));
+    const int fd = ::open(local.constData(), openFlags);
     if (fd < 0)
         return -errno;
     fi->fh = static_cast<uint64_t>(fd);
@@ -253,7 +254,10 @@ int omadrive_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
     const QString localStr = QString::fromUtf8(local);
     SyncStore::ensurePrivateDir(QFileInfo(localStr).absolutePath());
 
-    const int fd = ::open(local.constData(), fi->flags | O_CREAT | O_NOFOLLOW, mode & 0600);
+    const int createFlags = static_cast<int>(static_cast<unsigned int>(fi->flags)
+                                             | static_cast<unsigned int>(O_CREAT)
+                                             | static_cast<unsigned int>(O_NOFOLLOW));
+    const int fd = ::open(local.constData(), createFlags, mode & 0600u);
     if (fd < 0)
         return -errno;
     fi->fh = static_cast<uint64_t>(fd);
@@ -275,7 +279,11 @@ int omadrive_release(const char *path, struct fuse_file_info *fi) {
     const int fd = static_cast<int>(fi->fh);
     if (fd >= 0)
         ::close(fd);
-    if (s && (fi->flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)))
+    const unsigned int writeMask = static_cast<unsigned int>(O_WRONLY)
+        | static_cast<unsigned int>(O_RDWR)
+        | static_cast<unsigned int>(O_CREAT)
+        | static_cast<unsigned int>(O_TRUNC);
+    if (s && (static_cast<unsigned int>(fi->flags) & writeMask) != 0u)
         notifyLocalWrite(s, relFromFusePath(path));
     return 0;
 }
@@ -319,7 +327,7 @@ int omadrive_mkdir(const char *path, mode_t mode) {
         return -EACCES;
     const QString localStr = QString::fromUtf8(local);
     SyncStore::ensurePrivateDir(QFileInfo(localStr).absolutePath());
-    const int res = ::mkdir(local.constData(), mode & 0700);
+    const int res = ::mkdir(local.constData(), mode & 0700u);
     if (res < 0)
         return -errno;
     notifyLocalWrite(s, rel);
@@ -537,7 +545,10 @@ bool SmartMount::mountTask(const SyncTask &task, QString *error) {
 
     session->fuseHandle = f;
     session->worker = std::thread([session]() {
-        fuse_loop(session->fuseHandle);
+        struct fuse_loop_config cfg{};
+        cfg.clone_fd = 0;
+        cfg.max_idle_threads = 10;
+        fuse_loop_mt(session->fuseHandle, &cfg);
     });
 
     m_sessions.insert(task.id, session);

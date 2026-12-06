@@ -23,14 +23,19 @@
 #include <QTemporaryDir>
 #include <QUrlQuery>
 #include <QtTest>
+#include <atomic>
+#include <cerrno>
+#include <fcntl.h>
 #include <random>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 #include "backend.h"
 #include "credentials.h"
 #include "filepicker.h"
 #include "servicemanager.h"
+#include "smartmount.h"
 #include "syncengine.h"
 #include "syncstore.h"
 #include "synologyclient.h"
@@ -2271,6 +2276,274 @@ private slots:
                         QCOMPARE(diskSha, e.contentSha256);
                 }
             }
+        }
+    }
+
+    void liveFuse3SmartMountIntegration() {
+        if (!SmartMount::isAvailable())
+            QSKIP("FUSE3 /dev/fuse or fusermount3 is unavailable in this environment");
+
+        QTemporaryDir dir;
+        SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+        FakeRemoteClient client;
+        client.connected = true;
+        client.currentHost = QStringLiteral("https://nas.local:5001");
+        client.currentUser = QStringLiteral("alex");
+        client.files.insert(QStringLiteral("/home/Drive/remote.txt"), {false, "hello-from-nas-fuse", 1700000100});
+        client.files.insert(QStringLiteral("/home/Drive/docs/nested.txt"), {false, "nested-content", 1700000100});
+
+        SyncTask task;
+        task.id = QStringLiteral("fuse_live");
+        task.name = QStringLiteral("Live FUSE");
+        task.localPath = dir.filePath("mnt");
+        task.remotePath = QStringLiteral("/home/Drive");
+        task.smartSync = true;
+        task.mountOnDemand = true;
+        task.offloadAfterDays = 30;
+        task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+        SyncEngine engine(&store, &client);
+        bool syncDone = false;
+        engine.syncTask(task, false, [&](bool ok, const SyncSummary &s, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            QCOMPARE(s.trackedOnline, 2);
+            syncDone = true;
+        });
+        QTRY_VERIFY(syncDone);
+
+        SmartMount mount(&store, &engine);
+        QString mountErr;
+        QVERIFY2(mount.mountTask(task, &mountErr), qPrintable(mountErr));
+        QVERIFY(mount.isMounted(task.id));
+        struct UnmountGuard {
+            SmartMount *m;
+            QString id;
+            ~UnmountGuard() { m->unmountTask(id); }
+        } unmountGuard{&mount, task.id};
+
+        bool sawLocalChange = false;
+        connect(&engine, &SyncEngine::localChangeDetected, this, [&](const QString &tid) {
+            if (tid == task.id)
+                sawLocalChange = true;
+        });
+
+        // Run real POSIX filesystem operations from a worker thread so the Qt main
+        // thread stays free to service queued hydrateBlocking() callbacks.
+        std::atomic<bool> workerDone{false};
+        QString workerError;
+        const QString mnt = task.localPath;
+        std::thread worker([&]() {
+            auto fail = [&](const QString &msg) {
+                workerError = msg;
+                workerDone = true;
+            };
+
+            // 1. readdir lists online-only files and synthesized intermediate dirs.
+            const QStringList rootEntries = QDir(mnt).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
+            if (!rootEntries.contains(QStringLiteral("remote.txt")) || !rootEntries.contains(QStringLiteral("docs"))) {
+                fail(QStringLiteral("Missing expected root entries: %1").arg(rootEntries.join(", ")));
+                return;
+            }
+            const QStringList docsEntries = QDir(mnt + QStringLiteral("/docs")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
+            if (!docsEntries.contains(QStringLiteral("nested.txt"))) {
+                fail(QStringLiteral("Missing nested.txt in docs/: %1").arg(docsEntries.join(", ")));
+                return;
+            }
+
+            // 2. Synthesized intermediate directory has mode 0700; online file has mode 0600 + remote size.
+            struct stat st{};
+            if (::lstat((mnt + QStringLiteral("/docs")).toUtf8().constData(), &st) != 0) {
+                fail(QStringLiteral("lstat docs failed: errno=%1").arg(errno));
+                return;
+            }
+            if ((st.st_mode & 0777) != 0700) {
+                fail(QStringLiteral("Expected synthesized docs mode 0700, got %1").arg(st.st_mode & 0777, 0, 8));
+                return;
+            }
+            if (::lstat((mnt + QStringLiteral("/remote.txt")).toUtf8().constData(), &st) != 0) {
+                fail(QStringLiteral("lstat remote.txt failed: errno=%1").arg(errno));
+                return;
+            }
+            if ((st.st_mode & 0777) != 0600 || st.st_size != 19) {
+                fail(QStringLiteral("Unexpected remote.txt stat: mode=%1 size=%2").arg(st.st_mode & 0777, 0, 8).arg(st.st_size));
+                return;
+            }
+
+            // 3. Unlinking an unmaterialized Online file must return EOPNOTSUPP (not pretend success!).
+            if (::unlink((mnt + QStringLiteral("/remote.txt")).toUtf8().constData()) == 0 || errno != EOPNOTSUPP) {
+                fail(QStringLiteral("unlink on online file did not fail with EOPNOTSUPP (errno=%1)").arg(errno));
+                return;
+            }
+
+            // 4. Opening & reading remote.txt triggers on-demand hydration through the Qt main thread.
+            {
+                QFile rf(mnt + QStringLiteral("/remote.txt"));
+                if (!rf.open(QIODevice::ReadOnly)) {
+                    fail(QStringLiteral("open remote.txt failed: %1").arg(rf.errorString()));
+                    return;
+                }
+                const QByteArray data = rf.readAll();
+                if (data != QByteArray("hello-from-nas-fuse")) {
+                    fail(QStringLiteral("Unexpected hydrated data: %1").arg(QString::fromUtf8(data)));
+                    return;
+                }
+            }
+
+            // 5. Creating & writing a brand-new local file through the FUSE mount.
+            {
+                const QByteArray p = (mnt + QStringLiteral("/local-draft.txt")).toUtf8();
+                const int fd = ::open(p.constData(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+                if (fd < 0) {
+                    fail(QStringLiteral("create local-draft.txt failed: errno=%1").arg(errno));
+                    return;
+                }
+                const QByteArray body("written-through-fuse");
+                const ssize_t w = ::write(fd, body.constData(), static_cast<size_t>(body.size()));
+                ::close(fd);
+                if (w != body.size()) {
+                    fail(QStringLiteral("short write on local-draft.txt"));
+                    return;
+                }
+            }
+
+            // 6. Renaming an unmaterialized Online file hydrates it first and preserves exact content!
+            const QByteArray oldNested = (mnt + QStringLiteral("/docs/nested.txt")).toUtf8();
+            const QByteArray newNested = (mnt + QStringLiteral("/docs/renamed.txt")).toUtf8();
+            if (::rename(oldNested.constData(), newNested.constData()) != 0) {
+                fail(QStringLiteral("rename online nested.txt failed: errno=%1").arg(errno));
+                return;
+            }
+            {
+                QFile nf(QString::fromUtf8(newNested));
+                if (!nf.open(QIODevice::ReadOnly) || nf.readAll() != QByteArray("nested-content")) {
+                    fail(QStringLiteral("renamed online file content mismatch"));
+                    return;
+                }
+            }
+
+            // 7. Editor-style atomic save: write temp file and rename over remote.txt.
+            const QByteArray tmpPath = (mnt + QStringLiteral("/remote.txt.save")).toUtf8();
+            const QByteArray targetPath = (mnt + QStringLiteral("/remote.txt")).toUtf8();
+            {
+                const int fd = ::open(tmpPath.constData(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                if (fd < 0) {
+                    fail(QStringLiteral("create remote.txt.save failed: errno=%1").arg(errno));
+                    return;
+                }
+                const QByteArray updated("updated-via-atomic-rename");
+                const ssize_t w = ::write(fd, updated.constData(), static_cast<size_t>(updated.size()));
+                ::close(fd);
+                if (w != updated.size()) {
+                    fail(QStringLiteral("short write on atomic save temp"));
+                    return;
+                }
+            }
+            if (::rename(tmpPath.constData(), targetPath.constData()) != 0) {
+                fail(QStringLiteral("atomic rename over remote.txt failed: errno=%1").arg(errno));
+                return;
+            }
+
+            // 8. Truncate local-draft.txt to 7 bytes ("written").
+            if (::truncate((mnt + QStringLiteral("/local-draft.txt")).toUtf8().constData(), 7) != 0) {
+                fail(QStringLiteral("truncate local-draft.txt failed: errno=%1").arg(errno));
+                return;
+            }
+
+            workerDone = true;
+        });
+
+        QTRY_VERIFY_WITH_TIMEOUT(workerDone.load(), 15000);
+        worker.join();
+        QVERIFY2(workerError.isEmpty(), qPrintable(workerError));
+        QTRY_VERIFY(sawLocalChange);
+
+        // Unmount cleanly and verify a follow-up sync uploads every FUSE edit to the NAS.
+        mount.unmountTask(task.id);
+        QVERIFY(!mount.isMounted(task.id));
+
+        syncDone = false;
+        engine.syncTask(task, false, [&](bool ok, const SyncSummary &, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            syncDone = true;
+        });
+        QTRY_VERIFY(syncDone);
+
+        QCOMPARE(client.files.value(QStringLiteral("/home/Drive/remote.txt")).content, QByteArray("updated-via-atomic-rename"));
+        QCOMPARE(client.files.value(QStringLiteral("/home/Drive/local-draft.txt")).content, QByteArray("written"));
+        QCOMPARE(client.files.value(QStringLiteral("/home/Drive/docs/renamed.txt")).content, QByteArray("nested-content"));
+    }
+
+    void multiProcessTaskLockContention() {
+        const QString bin = QCoreApplication::applicationDirPath() + "/omadrive";
+        if (!QFile::exists(bin))
+            QFAIL("omadrive binary not found beside test binary");
+
+        QTemporaryDir dir;
+        SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+
+        ServerConfig cfg;
+        cfg.host = QStringLiteral("https://nas.local:5001");
+        cfg.username = QStringLiteral("alex");
+
+        SyncTask task;
+        task.id = QStringLiteral("locktest");
+        task.name = QStringLiteral("LockTest");
+        task.localPath = dir.filePath("local");
+        task.remotePath = QStringLiteral("/home/Drive");
+        task.smartSync = true;
+        task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+        QVERIFY(store.saveConfig(cfg, {task}));
+
+        const QByteArray payload("shared-file-payload");
+        const QString localFile = dir.filePath("local/item.txt");
+        QVERIFY(write(localFile, payload));
+        const QString sha = QString::fromLatin1(
+            QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex()).toLower();
+
+        SyncManifest manifest;
+        SyncEntry entry;
+        entry.relativePath = QStringLiteral("item.txt");
+        entry.isDir = false;
+        entry.size = payload.size();
+        entry.localMtime = QFileInfo(localFile).lastModified().toSecsSinceEpoch();
+        entry.remoteMtime = entry.localMtime;
+        entry.state = HydrationState::Hydrated;
+        entry.lastAccessedAt = entry.localMtime;
+        entry.contentSha256 = sha;
+        manifest.insert(entry.relativePath, entry);
+        QVERIFY(store.saveManifest(task.id, manifest,
+                                   {cfg.host, cfg.username, task.localPath, task.remotePath,
+                                    SyncStore::deviceIdForPath(task.localPath)}));
+
+        // 1. Hold the cross-process lock in parent; real child CLI process MUST fail cleanly and leave disk untouched.
+        {
+            auto parentLock = store.lockTask(task.id);
+            QVERIFY(parentLock != nullptr);
+
+            QProcess child;
+            child.start(bin, {QStringLiteral("offload"), QStringLiteral("locktest"),
+                              QStringLiteral("item.txt"), QStringLiteral("--json"),
+                              QStringLiteral("--config"), dir.filePath("cfg")});
+            QVERIFY(child.waitForFinished(15000));
+            QVERIFY(child.exitCode() != 0);
+            const QJsonObject obj = QJsonDocument::fromJson(child.readAllStandardOutput()).object();
+            QCOMPARE(obj.value(QStringLiteral("ok")).toBool(), false);
+            QVERIFY(obj.value(QStringLiteral("error")).toString().contains(QStringLiteral("syncing"), Qt::CaseInsensitive));
+            QVERIFY(QFile::exists(localFile));
+        }
+
+        // 2. Once parent releases lock, real child CLI process succeeds and offloads item.txt cleanly.
+        {
+            QProcess child;
+            child.start(bin, {QStringLiteral("offload"), QStringLiteral("locktest"),
+                              QStringLiteral("item.txt"), QStringLiteral("--json"),
+                              QStringLiteral("--config"), dir.filePath("cfg")});
+            QVERIFY(child.waitForFinished(15000));
+            QCOMPARE(child.exitCode(), 0);
+            const QJsonObject obj = QJsonDocument::fromJson(child.readAllStandardOutput()).object();
+            QCOMPARE(obj.value(QStringLiteral("ok")).toBool(), true);
+            QVERIFY(!QFile::exists(localFile));
+            QCOMPARE(store.loadManifest(task.id).value(QStringLiteral("item.txt")).state, HydrationState::Online);
         }
     }
 

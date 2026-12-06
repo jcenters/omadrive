@@ -120,7 +120,7 @@ bool writeAllFd(int fd, const QByteArray &data, QString *error) {
             if (errno == EINTR)
                 continue;
             if (error)
-                *error = QString::fromLocal8Bit(std::strerror(errno));
+                *error = qt_error_string(errno);
             return false;
         }
         off += w;
@@ -781,7 +781,7 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
 
     struct stat st{};
     if (::fstat(fd, &st) != 0) {
-        const QString err = QString::fromLocal8Bit(std::strerror(errno));
+        const QString err = qt_error_string(errno);
         ::close(fd);
         if (callback)
             callback({false, 0, 0, {}, tr("Could not open local file: %1").arg(err)});
@@ -890,7 +890,7 @@ void SynologyClient::downloadFile(const QString &remotePath, const QString &loca
     const QByteArray tmpName = QStringLiteral(".omadrive.tmp.%1").arg(QRandomGenerator::global()->generate64()).toUtf8();
     const int tmpFd = ::openat(parentFd, tmpName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (tmpFd < 0) {
-        const QString err = QString::fromLocal8Bit(std::strerror(errno));
+        const QString err = qt_error_string(errno);
         ::close(parentFd);
         if (callback)
             callback({false, 0, {}, tr("Could not write local file: %1").arg(err)});
@@ -1037,7 +1037,7 @@ void SynologyClient::downloadFile(const QString &remotePath, const QString &loca
         }
 
         if (::fsync(st->tmpFd) != 0) {
-            const QString err = QString::fromLocal8Bit(std::strerror(errno));
+            const QString err = qt_error_string(errno);
             st->cleanup(true);
             if (callback)
                 callback({false, 0, {}, tr("Could not finalize downloaded file: %1").arg(err)});
@@ -1051,7 +1051,7 @@ void SynologyClient::downloadFile(const QString &remotePath, const QString &loca
             const int errNo = errno;
             const QString err = (noOverwrite && errNo == EEXIST)
                 ? tr("A local file already exists at this path; sync first to avoid overwriting it.")
-                : QString::fromLocal8Bit(std::strerror(errNo));
+                : qt_error_string(errNo);
             st->cleanup(true);
             if (callback)
                 callback({false, 0, {}, tr("Could not finalize downloaded file: %1").arg(err)});

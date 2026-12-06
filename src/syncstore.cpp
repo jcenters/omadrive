@@ -26,7 +26,7 @@ bool scanDirFd(int dirFd, const QString &relPrefix, const QStringList &ignorePat
     const int dupFd = ::fcntl(dirFd, F_DUPFD_CLOEXEC, 0);
     if (dupFd < 0) {
         if (error)
-            *error = QString::fromLocal8Bit(std::strerror(errno));
+            *error = qt_error_string(errno);
         return false;
     }
     DIR *dir = ::fdopendir(dupFd);
@@ -34,7 +34,7 @@ bool scanDirFd(int dirFd, const QString &relPrefix, const QStringList &ignorePat
         const int err = errno;
         ::close(dupFd);
         if (error)
-            *error = QString::fromLocal8Bit(std::strerror(err));
+            *error = qt_error_string(err);
         return false;
     }
 
@@ -46,7 +46,7 @@ bool scanDirFd(int dirFd, const QString &relPrefix, const QStringList &ignorePat
                 const int err = errno;
                 ::closedir(dir);
                 if (error)
-                    *error = QString::fromLocal8Bit(std::strerror(err));
+                    *error = qt_error_string(err);
                 return false;
             }
             break;
@@ -65,7 +65,7 @@ bool scanDirFd(int dirFd, const QString &relPrefix, const QStringList &ignorePat
             const int err = errno;
             ::closedir(dir);
             if (error)
-                *error = QStringLiteral("%1: %2").arg(rel, QString::fromLocal8Bit(std::strerror(err)));
+                *error = QStringLiteral("%1: %2").arg(rel, qt_error_string(err));
             return false;
         }
 
@@ -93,7 +93,7 @@ bool scanDirFd(int dirFd, const QString &relPrefix, const QStringList &ignorePat
                 const int err = errno;
                 ::closedir(dir);
                 if (error)
-                    *error = QStringLiteral("%1: %2").arg(rel, QString::fromLocal8Bit(std::strerror(err)));
+                    *error = QStringLiteral("%1: %2").arg(rel, qt_error_string(err));
                 return false;
             }
             const bool ok = scanDirFd(childFd, rel, ignorePatterns, entries, error);
@@ -542,7 +542,7 @@ int SyncStore::openContainedParentDir(const QString &rootPath, const QString &re
     int dirFd = ::open(rootUtf8.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirFd < 0) {
         if (error)
-            *error = QString::fromLocal8Bit(std::strerror(errno));
+            *error = qt_error_string(errno);
         return -1;
     }
 
@@ -554,7 +554,7 @@ int SyncStore::openContainedParentDir(const QString &rootPath, const QString &re
                 const int err = errno;
                 ::close(dirFd);
                 if (error)
-                    *error = QString::fromLocal8Bit(std::strerror(err));
+                    *error = qt_error_string(err);
                 return -1;
             }
         }
@@ -562,7 +562,7 @@ int SyncStore::openContainedParentDir(const QString &rootPath, const QString &re
         ::close(dirFd);
         if (nextFd < 0) {
             if (error)
-                *error = QString::fromLocal8Bit(std::strerror(errno));
+                *error = qt_error_string(errno);
             return -1;
         }
         dirFd = nextFd;
@@ -584,7 +584,7 @@ int SyncStore::openContainedReadOnly(const QString &rootPath, const QString &rel
     ::close(parentFd);
     if (fileFd < 0) {
         if (error)
-            *error = QString::fromLocal8Bit(std::strerror(errno));
+            *error = qt_error_string(errno);
         return -1;
     }
 
@@ -610,7 +610,7 @@ bool SyncStore::createContainedDir(const QString &rootPath, const QString &relat
     if (res != 0 && err != EEXIST) {
         ::close(parentFd);
         if (error)
-            *error = QString::fromLocal8Bit(std::strerror(err));
+            *error = qt_error_string(err);
         return false;
     }
     // Verify the target is a real directory, not a symlink.
@@ -636,7 +636,7 @@ bool SyncStore::removeContained(const QString &rootPath, const QString &relative
         if (err == ENOENT)
             return true;
         if (error)
-            *error = QString::fromLocal8Bit(std::strerror(err));
+            *error = qt_error_string(err);
         return false;
     }
     if (S_ISLNK(st.st_mode)) {
@@ -655,7 +655,7 @@ bool SyncStore::removeContained(const QString &rootPath, const QString &relative
         if (res == 0 || err == ENOENT || err == ENOTEMPTY || err == EEXIST)
             return true;
         if (error)
-            *error = QString::fromLocal8Bit(std::strerror(err));
+            *error = qt_error_string(err);
         return false;
     }
 
@@ -665,7 +665,7 @@ bool SyncStore::removeContained(const QString &rootPath, const QString &relative
     if (res == 0 || err == ENOENT)
         return true;
     if (error)
-        *error = QString::fromLocal8Bit(std::strerror(err));
+        *error = qt_error_string(err);
     return false;
 }
 
@@ -689,7 +689,7 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
         ::close(srcFd);
         ::close(dstParentFd);
         if (error)
-            *error = QString::fromLocal8Bit(std::strerror(err));
+            *error = qt_error_string(err);
         return false;
     }
 
@@ -701,7 +701,7 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
             if (errno == EINTR)
                 continue;
             if (error)
-                *error = QString::fromLocal8Bit(std::strerror(errno));
+                *error = qt_error_string(errno);
             ok = false;
             break;
         }
@@ -714,7 +714,7 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
                 if (errno == EINTR)
                     continue;
                 if (error)
-                    *error = QString::fromLocal8Bit(std::strerror(errno));
+                    *error = qt_error_string(errno);
                 ok = false;
                 break;
             }
@@ -726,7 +726,7 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
 
     if (ok && ::fsync(dstFd) != 0) {
         if (error)
-            *error = QString::fromLocal8Bit(std::strerror(errno));
+            *error = qt_error_string(errno);
         ok = false;
     }
     ::close(srcFd);
@@ -735,7 +735,7 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
     const QByteArray dstLeafUtf8 = dstLeaf.toUtf8();
     if (!ok || ::renameat(dstParentFd, tmpName.constData(), dstParentFd, dstLeafUtf8.constData()) != 0) {
         if (ok && error)
-            *error = QString::fromLocal8Bit(std::strerror(errno));
+            *error = qt_error_string(errno);
         ::unlinkat(dstParentFd, tmpName.constData(), 0);
         ::close(dstParentFd);
         return false;
@@ -1038,7 +1038,7 @@ LocalScanResult SyncStore::scanLocalDirectory(const QString &rootPath, const QSt
     const int rootFd = ::open(rootUtf8.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (rootFd < 0) {
         result.complete = false;
-        result.error = QString::fromLocal8Bit(std::strerror(errno));
+        result.error = qt_error_string(errno);
         return result;
     }
 

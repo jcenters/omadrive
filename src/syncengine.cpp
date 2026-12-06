@@ -93,6 +93,23 @@ bool localContentUnchangedSinceBase(const QString &rootPath, const QString &rela
     return localMatchesBase(disk, entry);
 }
 
+bool isSafeTaskRoot(const SyncStore *store, const SyncTask &task, QString *reason = nullptr) {
+    if (task.smartSync && task.mountOnDemand) {
+        // When FUSE3 on-demand mounting is enabled, SyncEngine operates solely on
+        // the private cache root (never touching the FUSE mountpoint itself, which
+        // would recurse into FUSE during hydrateBlocking). SmartMount::mountTask
+        // validates task.localPath with isSafeLocalSyncRoot() before mounting.
+        if (!SyncStore::isSafeTaskId(task.id) || !QDir::isAbsolutePath(task.localPath)
+            || !store || store->storageRoot(task).isEmpty()) {
+            if (reason)
+                *reason = QStringLiteral("Invalid mount-on-demand task root.");
+            return false;
+        }
+        return true;
+    }
+    return SyncStore::isSafeLocalSyncRoot(task.localPath, reason);
+}
+
 } // namespace
 
 SyncEngine::SyncEngine(SyncStore *store, RemoteClient *client, QObject *parent)
@@ -481,7 +498,7 @@ void SyncEngine::syncTask(const SyncTask &task, bool dryRun,
     }
 
     QString rootErr;
-    if (!SyncStore::isSafeLocalSyncRoot(task.localPath, &rootErr)) {
+    if (!isSafeTaskRoot(m_store, task, &rootErr)) {
         if (callback)
             callback(false, {}, tr("Rejected unsafe path."));
         return;
@@ -691,7 +708,7 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
             return;
         }
 
-        const SyncAction act = actions.at(index);
+        const SyncAction &act = actions.at(index);
         m_currentFile = act.relativePath;
         m_completedSteps = index;
         if (index % 64 == 0)
@@ -1027,7 +1044,7 @@ void SyncEngine::hydrateFile(const SyncTask &task, const QString &relativePath,
             callback(false, {}, tr("Connect to your Synology NAS before syncing."));
         return;
     }
-    if (!SyncStore::isSafeLocalSyncRoot(task.localPath)) {
+    if (!isSafeTaskRoot(m_store, task)) {
         if (callback)
             callback(false, {}, tr("Rejected unsafe path."));
         return;
@@ -1144,7 +1161,7 @@ void SyncEngine::hydrateFile(const SyncTask &task, const QString &relativePath,
 }
 
 bool SyncEngine::offloadFileLocked(const SyncTask &task, const QString &relativePath, QString *error) {
-    if (!SyncStore::isSafeLocalSyncRoot(task.localPath)) {
+    if (!isSafeTaskRoot(m_store, task)) {
         if (error)
             *error = tr("Rejected unsafe path.");
         return false;
@@ -1231,7 +1248,7 @@ bool SyncEngine::offloadFile(const SyncTask &task, const QString &relativePath, 
 
 void SyncEngine::pinFile(const SyncTask &task, const QString &relativePath, bool pinned,
                          std::function<void(bool ok, const QString &error)> callback) {
-    if (!SyncStore::isSafeLocalSyncRoot(task.localPath)) {
+    if (!isSafeTaskRoot(m_store, task)) {
         if (callback)
             callback(false, tr("Rejected unsafe path."));
         return;
@@ -1335,7 +1352,7 @@ void SyncEngine::pinFile(const SyncTask &task, const QString &relativePath, bool
 }
 
 int SyncEngine::runAutoOffloadLocked(const SyncTask &task, qint64 nowEpochSecs) {
-    if (!task.smartSync || !SyncStore::isSafeLocalSyncRoot(task.localPath))
+    if (!task.smartSync || !isSafeTaskRoot(m_store, task))
         return 0;
     const qint64 now = nowEpochSecs > 0 ? nowEpochSecs : QDateTime::currentSecsSinceEpoch();
     const QString rootPath = m_store->storageRoot(task);
