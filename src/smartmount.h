@@ -21,6 +21,7 @@ public:
     static bool isAvailable();
 
     bool isMounted(const QString &taskId) const;
+    bool hasActiveWriter(const QString &taskId, const QString &relativePath) const;
     bool mountTask(const SyncTask &task, QString *error = nullptr);
     void unmountTask(const QString &taskId);
     void unmountAll();

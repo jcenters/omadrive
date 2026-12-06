@@ -17,16 +17,11 @@
 #include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QTimer>
-#include <QUrlQuery>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sys/syscall.h>
-#include <linux/fs.h>
-#endif
 
 #include "syncstore.h"
 
@@ -214,27 +209,21 @@ bool writeAllFd(int fd, const QByteArray &data, QString *error) {
     return true;
 }
 
-int atomicRenameAt(int dirFd, const char *tmpName, const char *dstName, bool noOverwrite) {
-    if (!noOverwrite)
-        return ::renameat(dirFd, tmpName, dirFd, dstName);
-#if defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
-    const long res = ::syscall(SYS_renameat2, dirFd, tmpName, dirFd, dstName, RENAME_NOREPLACE);
-    if (res == 0)
-        return 0;
-    if (errno != ENOSYS && errno != EINVAL)
-        return -1;
-#endif
-    // Fallback when renameat2/RENAME_NOREPLACE is unsupported on a filesystem:
-    // linkat fails atomically with EEXIST if dstName already exists.
-    if (::linkat(dirFd, tmpName, dirFd, dstName, 0) != 0)
-        return -1;
-    ::unlinkat(dirFd, tmpName, 0);
-    return 0;
-}
-
 } // namespace
 
 SynologyClient::SynologyClient(QObject *parent) : RemoteClient(parent) {}
+
+QByteArray SynologyClient::encodeFormFields(const QList<QPair<QString, QString>> &fields) {
+    QByteArray out;
+    for (int i = 0; i < fields.size(); ++i) {
+        if (i > 0)
+            out.append('&');
+        out.append(QUrl::toPercentEncoding(fields.at(i).first));
+        out.append('=');
+        out.append(QUrl::toPercentEncoding(fields.at(i).second));
+    }
+    return out;
+}
 
 QString SynologyClient::normalizeHost(const QString &host) {
     QString clean = host.trimmed();
@@ -318,7 +307,10 @@ void SynologyClient::configure(const QString &host, const QString &username, con
     const QString cleanUser = username.trimmed();
     const QString normPin = pinnedCertSha256.trimmed().toLower();
     const bool identityChanged = (normalized != m_baseUrl || cleanUser != m_username);
-    if (identityChanged || verifyTls != m_verifyTls || normPin != m_pinnedCertSha256) {
+    const bool securityChanged = (verifyTls != m_verifyTls || normPin != m_pinnedCertSha256);
+    if (identityChanged || securityChanged || password != m_password || (!deviceId.isEmpty() && deviceId.trimmed() != m_deviceId))
+        ++m_authGeneration;
+    if (identityChanged || securityChanged) {
         m_sid.clear();
         m_synoToken.clear();
         m_apis.clear();
@@ -389,6 +381,7 @@ QString SynologyClient::formatFingerprint(const QString &sha256Hex) {
 }
 
 void SynologyClient::clearSensitiveAuth() {
+    ++m_authGeneration;
     m_sid.clear();
     m_synoToken.clear();
     m_password.fill(QChar('\0'));
@@ -399,15 +392,13 @@ void SynologyClient::clearSensitiveAuth() {
     m_nam.clearConnectionCache();
 }
 
-QNetworkReply *SynologyClient::postForm(const QUrl &url, const QList<QPair<QString, QString>> &fields, int timeoutMs) {
-    QUrlQuery body;
-    for (const auto &pair : fields)
-        body.addQueryItem(pair.first, pair.second);
+QNetworkReply *SynologyClient::postForm(const QUrl &url, const QList<QPair<QString, QString>> &fields,
+                                        quint64 authGen, int timeoutMs) {
     QNetworkRequest req = makeRequest(url);
     req.setTransferTimeout(timeoutMs);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded"));
-    QNetworkReply *reply = m_nam.post(req, body.toString(QUrl::FullyEncoded).toUtf8());
-    attachTlsPolicy(reply);
+    QNetworkReply *reply = m_nam.post(req, encodeFormFields(fields));
+    attachTlsPolicy(reply, authGen);
     return reply;
 }
 
@@ -415,10 +406,8 @@ QUrl SynologyClient::apiUrl(const QString &apiName, const QString &fallbackPath,
                             const QList<QPair<QString, QString>> &params) const {
     const QString cgi = m_apis.contains(apiName) ? m_apis.value(apiName).path : fallbackPath;
     QUrl url(m_baseUrl + QStringLiteral("/webapi/") + cgi);
-    QUrlQuery query;
-    for (const auto &pair : params)
-        query.addQueryItem(pair.first, pair.second);
-    url.setQuery(query);
+    if (!params.isEmpty())
+        url.setQuery(QString::fromLatin1(encodeFormFields(params)), QUrl::StrictMode);
     return url;
 }
 
@@ -443,11 +432,15 @@ QNetworkRequest SynologyClient::makeRequest(const QUrl &url) const {
     return req;
 }
 
-void SynologyClient::attachTlsPolicy(QNetworkReply *reply) {
+void SynologyClient::attachTlsPolicy(QNetworkReply *reply, quint64 authGen) {
     // Enforce certificate pinning on EVERY completed TLS handshake when
     // verification is off — including when a certificate chains to a trusted CA
     // (such as a local intercepting CA) where Qt never emits sslErrors.
-    connect(reply, &QNetworkReply::encrypted, this, [this, reply]() {
+    connect(reply, &QNetworkReply::encrypted, this, [this, reply, authGen]() {
+        if (authGen != m_authGeneration) {
+            reply->abort();
+            return;
+        }
         if (m_verifyTls)
             return;
         const QString sha256 = certSha256(reply->sslConfiguration().peerCertificate());
@@ -471,7 +464,11 @@ void SynologyClient::attachTlsPolicy(QNetworkReply *reply) {
     if (m_verifyTls)
         return;
 
-    connect(reply, &QNetworkReply::sslErrors, this, [this, reply](const QList<QSslError> &errors) {
+    connect(reply, &QNetworkReply::sslErrors, this, [this, reply, authGen](const QList<QSslError> &errors) {
+        if (authGen != m_authGeneration) {
+            reply->abort();
+            return;
+        }
         const QSslCertificate cert = reply->sslConfiguration().peerCertificate();
         const QString sha256 = certSha256(cert);
         if (sha256.isEmpty())
@@ -522,34 +519,50 @@ void SynologyClient::connectServer(const QString &otpCode,
         return;
     }
 
-    discoverApis([this, otpCode, callback](bool ok, const QString &error) {
+    const quint64 attemptGen = ++m_authGeneration;
+    const QString attemptHost = m_baseUrl;
+    const QString attemptUser = m_username;
+    discoverApis(attemptGen, attemptHost, attemptUser,
+                 [this, attemptGen, attemptHost, attemptUser, otpCode, callback](bool ok, const QString &error) {
+        if (attemptGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            if (callback)
+                callback(false, false, tr("Connection attempt was superseded."));
+            return;
+        }
         if (!ok) {
             if (callback)
                 callback(false, false, error);
             return;
         }
-        performLogin(otpCode, callback);
+        performLogin(attemptGen, attemptHost, attemptUser, otpCode, callback);
     });
 }
 
-void SynologyClient::discoverApis(std::function<void(bool ok, const QString &error)> callback) {
-    QUrl url(m_baseUrl + QStringLiteral("/webapi/query.cgi"));
-    QUrlQuery q;
-    q.addQueryItem(QStringLiteral("api"), QStringLiteral("SYNO.API.Info"));
-    q.addQueryItem(QStringLiteral("version"), QStringLiteral("1"));
-    q.addQueryItem(QStringLiteral("method"), QStringLiteral("query"));
-    q.addQueryItem(QStringLiteral("query"),
-                   QStringLiteral("SYNO.API.Auth,"
-                                  "SYNO.SynologyDrive.TeamFolders,SYNO.SynologyDrive.Files,"
-                                  "SYNO.SynologyDrive.Revisions,SYNO.SynologyDrive.Tasks,"
-                                  "SYNO.FileStation.List,SYNO.FileStation.Upload,"
-                                  "SYNO.FileStation.Download,SYNO.FileStation.CreateFolder,SYNO.FileStation.Delete"));
-    url.setQuery(q);
+void SynologyClient::discoverApis(quint64 authGen, const QString &attemptHost, const QString &attemptUser,
+                                  std::function<void(bool ok, const QString &error)> callback) {
+    QUrl url(attemptHost + QStringLiteral("/webapi/query.cgi"));
+    const QList<QPair<QString, QString>> queryFields{
+        {QStringLiteral("api"), QStringLiteral("SYNO.API.Info")},
+        {QStringLiteral("version"), QStringLiteral("1")},
+        {QStringLiteral("method"), QStringLiteral("query")},
+        {QStringLiteral("query"),
+         QStringLiteral("SYNO.API.Auth,"
+                        "SYNO.SynologyDrive.TeamFolders,SYNO.SynologyDrive.Files,"
+                        "SYNO.SynologyDrive.Revisions,SYNO.SynologyDrive.Tasks,"
+                        "SYNO.FileStation.List,SYNO.FileStation.Upload,"
+                        "SYNO.FileStation.Download,SYNO.FileStation.CreateFolder,SYNO.FileStation.Delete")},
+    };
+    url.setQuery(QString::fromLatin1(encodeFormFields(queryFields)), QUrl::StrictMode);
 
     QNetworkReply *reply = m_nam.get(makeRequest(url));
-    attachTlsPolicy(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
+    attachTlsPolicy(reply, authGen);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, authGen, attemptHost, attemptUser, callback]() {
         reply->deleteLater();
+        if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            if (callback)
+                callback(false, tr("Connection attempt was superseded."));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
                 callback(false, m_tlsPinConfirmationRequired ? formatNetworkError(reply)
@@ -582,8 +595,14 @@ void SynologyClient::discoverApis(std::function<void(bool ok, const QString &err
     });
 }
 
-void SynologyClient::performLogin(const QString &otpCode,
+void SynologyClient::performLogin(quint64 authGen, const QString &attemptHost, const QString &attemptUser,
+                                  const QString &otpCode,
                                   std::function<void(bool ok, bool otpRequired, const QString &error)> callback) {
+    if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+        if (callback)
+            callback(false, false, tr("Connection attempt was superseded."));
+        return;
+    }
     m_sid.clear();
     m_synoToken.clear();
 
@@ -592,24 +611,25 @@ void SynologyClient::performLogin(const QString &otpCode,
         : QStringLiteral("entry.cgi");
     const int ver = apiVersion(QStringLiteral("SYNO.API.Auth"), 6);
 
-    QUrl url(m_baseUrl + QStringLiteral("/webapi/") + authPath);
-    QUrlQuery body;
-    body.addQueryItem(QStringLiteral("api"), QStringLiteral("SYNO.API.Auth"));
-    body.addQueryItem(QStringLiteral("version"), QString::number(ver));
-    body.addQueryItem(QStringLiteral("method"), QStringLiteral("login"));
-    body.addQueryItem(QStringLiteral("account"), m_username);
-    body.addQueryItem(QStringLiteral("passwd"), m_password);
-    body.addQueryItem(QStringLiteral("session"), m_activeSession);
-    body.addQueryItem(QStringLiteral("format"), QStringLiteral("sid"));
-    body.addQueryItem(QStringLiteral("enable_syno_token"), QStringLiteral("yes"));
+    QUrl url(attemptHost + QStringLiteral("/webapi/") + authPath);
+    QList<QPair<QString, QString>> fields{
+        {QStringLiteral("api"), QStringLiteral("SYNO.API.Auth")},
+        {QStringLiteral("version"), QString::number(ver)},
+        {QStringLiteral("method"), QStringLiteral("login")},
+        {QStringLiteral("account"), attemptUser},
+        {QStringLiteral("passwd"), m_password},
+        {QStringLiteral("session"), m_activeSession},
+        {QStringLiteral("format"), QStringLiteral("sid")},
+        {QStringLiteral("enable_syno_token"), QStringLiteral("yes")},
+    };
     const QString devName = m_deviceName.isEmpty() ? QStringLiteral("omadrive") : m_deviceName;
     if (!otpCode.trimmed().isEmpty()) {
-        body.addQueryItem(QStringLiteral("otp_code"), otpCode.trimmed());
-        body.addQueryItem(QStringLiteral("enable_device_token"), QStringLiteral("yes"));
-        body.addQueryItem(QStringLiteral("device_name"), devName);
+        fields.append({QStringLiteral("otp_code"), otpCode.trimmed()});
+        fields.append({QStringLiteral("enable_device_token"), QStringLiteral("yes")});
+        fields.append({QStringLiteral("device_name"), devName});
     } else if (!m_deviceId.isEmpty()) {
-        body.addQueryItem(QStringLiteral("device_id"), m_deviceId);
-        body.addQueryItem(QStringLiteral("device_name"), devName);
+        fields.append({QStringLiteral("device_id"), m_deviceId});
+        fields.append({QStringLiteral("device_name"), devName});
     }
 
     QNetworkRequest req(url);
@@ -617,12 +637,17 @@ void SynologyClient::performLogin(const QString &otpCode,
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded"));
 
-    QByteArray encoded = body.toString(QUrl::FullyEncoded).toUtf8();
+    QByteArray encoded = encodeFormFields(fields);
     QNetworkReply *reply = m_nam.post(req, encoded);
     encoded.fill('\0');
-    attachTlsPolicy(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
+    attachTlsPolicy(reply, authGen);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, authGen, attemptHost, attemptUser, callback]() {
         reply->deleteLater();
+        if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            if (callback)
+                callback(false, false, tr("Connection attempt was superseded."));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
                 callback(false, false, m_tlsPinConfirmationRequired ? formatNetworkError(reply)
@@ -670,52 +695,75 @@ void SynologyClient::disconnectServer(std::function<void()> callback) {
         {QStringLiteral("method"), QStringLiteral("logout")},
         {QStringLiteral("session"), m_activeSession},
     };
-    QNetworkReply *reply = postForm(url, fields, 15000);
+    const quint64 logoutGen = m_authGeneration;
+    QNetworkReply *reply = postForm(url, fields, logoutGen, 15000);
     clearSensitiveAuth();
-    connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
+    const quint64 postClearGen = m_authGeneration;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, postClearGen, callback]() {
         reply->deleteLater();
-        m_nam.setCookieJar(new QNetworkCookieJar(&m_nam));
+        if (postClearGen == m_authGeneration)
+            m_nam.setCookieJar(new QNetworkCookieJar(&m_nam));
         if (callback)
             callback();
     });
 }
 
 void SynologyClient::listShares(std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) {
-    listSharesImpl(false, std::move(callback));
+    listSharesImpl(false, m_authGeneration, std::move(callback));
 }
 
-void SynologyClient::listSharesImpl(bool retried,
+void SynologyClient::listSharesImpl(bool retried, quint64 authGen,
                                     std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) {
+    const QString attemptHost = m_baseUrl;
+    const QString attemptUser = m_username;
     if (m_useDriveApi) {
         const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.TeamFolders"), QStringLiteral("entry.cgi"), {});
         QNetworkReply *reply = postForm(url, {
             {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.TeamFolders")},
             {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.TeamFolders"), 1))},
             {QStringLiteral("method"), QStringLiteral("list")},
-        });
-        connect(reply, &QNetworkReply::finished, this, [this, reply, retried, callback]() {
+        }, authGen);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, retried, authGen, attemptHost, attemptUser, callback]() {
             reply->deleteLater();
+            if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+                if (callback)
+                    callback(false, {}, tr("Connection attempt was superseded."));
+                return;
+            }
             if (reply->error() != QNetworkReply::NoError) {
                 if (callback)
                     callback(false, {}, formatNetworkError(reply));
                 return;
             }
-            const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+            QJsonParseError parseErr;
+            const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll(), &parseErr);
+            if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+                if (callback)
+                    callback(false, {}, tr("Incomplete folder listing returned by NAS."));
+                return;
+            }
+            const QJsonObject root = doc.object();
             if (!root.value(QStringLiteral("success")).toBool()) {
                 const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
                 if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
-                    performLogin({}, [this, callback](bool ok, bool, const QString &err) {
+                    performLogin(authGen, attemptHost, attemptUser, {}, [this, authGen, callback](bool ok, bool, const QString &err) {
                         if (!ok) {
                             if (callback)
                                 callback(false, {}, err);
                             return;
                         }
-                        listSharesImpl(true, callback);
+                        listSharesImpl(true, authGen, callback);
                     });
                     return;
                 }
                 if (callback)
                     callback(false, {}, describeErrorCode(code, false));
+                return;
+            }
+            const QJsonValue dataVal = root.value(QStringLiteral("data"));
+            if (!dataVal.isObject() || !dataVal.toObject().value(QStringLiteral("items")).isArray()) {
+                if (callback)
+                    callback(false, {}, tr("Incomplete folder listing returned by NAS."));
                 return;
             }
             QList<RemoteItem> items;
@@ -725,7 +773,7 @@ void SynologyClient::listSharesImpl(bool retried,
             myDrive.isDir = true;
             items.append(myDrive);
 
-            const QJsonArray arr = root.value(QStringLiteral("data")).toObject().value(QStringLiteral("items")).toArray();
+            const QJsonArray arr = dataVal.toObject().value(QStringLiteral("items")).toArray();
             for (const QJsonValue &val : arr) {
                 const QJsonObject obj = val.toObject();
                 const QString name = obj.value(QStringLiteral("name")).toString();
@@ -752,26 +800,38 @@ void SynologyClient::listSharesImpl(bool retried,
     });
 
     QNetworkReply *reply = m_nam.get(makeRequest(url));
-    attachTlsPolicy(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, retried, callback]() {
+    attachTlsPolicy(reply, authGen);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, retried, authGen, attemptHost, attemptUser, callback]() {
         reply->deleteLater();
+        if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            if (callback)
+                callback(false, {}, tr("Connection attempt was superseded."));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
                 callback(false, {}, formatNetworkError(reply));
             return;
         }
 
-        const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+        QJsonParseError parseErr;
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll(), &parseErr);
+        if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+            if (callback)
+                callback(false, {}, tr("Incomplete folder listing returned by NAS."));
+            return;
+        }
+        const QJsonObject root = doc.object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
             if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
-                performLogin({}, [this, callback](bool ok, bool, const QString &err) {
+                performLogin(authGen, attemptHost, attemptUser, {}, [this, authGen, callback](bool ok, bool, const QString &err) {
                     if (!ok) {
                         if (callback)
                             callback(false, {}, err);
                         return;
                     }
-                    listSharesImpl(true, callback);
+                    listSharesImpl(true, authGen, callback);
                 });
                 return;
             }
@@ -780,8 +840,14 @@ void SynologyClient::listSharesImpl(bool retried,
             return;
         }
 
+        const QJsonValue dataVal = root.value(QStringLiteral("data"));
+        if (!dataVal.isObject() || !dataVal.toObject().value(QStringLiteral("shares")).isArray()) {
+            if (callback)
+                callback(false, {}, tr("Incomplete folder listing returned by NAS."));
+            return;
+        }
         QList<RemoteItem> items;
-        const QJsonArray shares = root.value(QStringLiteral("data")).toObject().value(QStringLiteral("shares")).toArray();
+        const QJsonArray shares = dataVal.toObject().value(QStringLiteral("shares")).toArray();
         for (const QJsonValue &val : shares) {
             RemoteItem item = parseFileObject(val.toObject());
             item.isDir = true;
@@ -799,11 +865,14 @@ void SynologyClient::listFolder(const QString &remotePath,
         listShares(callback);
         return;
     }
-    listFolderPage(norm, 0, {}, false, callback);
+    listFolderPage(norm, 0, {}, false, m_authGeneration, callback);
 }
 
-void SynologyClient::listFolderPage(const QString &remotePath, int offset, QList<RemoteItem> accumulated, bool retried,
+void SynologyClient::listFolderPage(const QString &remotePath, int offset, QList<RemoteItem> accumulated,
+                                    bool retried, quint64 authGen,
                                     std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) {
+    const QString attemptHost = m_baseUrl;
+    const QString attemptUser = m_username;
     QNetworkReply *reply = nullptr;
     if (m_useDriveApi) {
         const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {});
@@ -814,7 +883,7 @@ void SynologyClient::listFolderPage(const QString &remotePath, int offset, QList
             {QStringLiteral("path"), jsonString(remotePath)},
             {QStringLiteral("offset"), QString::number(offset)},
             {QStringLiteral("limit"), QStringLiteral("500")},
-        });
+        }, authGen);
     } else {
         const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.List"), QStringLiteral("entry.cgi"), {
             {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.List")},
@@ -826,28 +895,42 @@ void SynologyClient::listFolderPage(const QString &remotePath, int offset, QList
             {QStringLiteral("additional"), QStringLiteral("[\"size\",\"time\"]")},
         });
         reply = m_nam.get(makeRequest(url));
-        attachTlsPolicy(reply);
+        attachTlsPolicy(reply, authGen);
     }
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, remotePath, offset, accumulated, retried, callback]() mutable {
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, remotePath, offset, accumulated, retried, authGen, attemptHost, attemptUser, callback]() mutable {
         reply->deleteLater();
+        if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            if (callback)
+                callback(false, {}, tr("Connection attempt was superseded."));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
                 callback(false, {}, formatNetworkError(reply));
             return;
         }
 
-        const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+        QJsonParseError parseErr;
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll(), &parseErr);
+        if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+            if (callback)
+                callback(false, {}, tr("Incomplete folder listing returned by NAS."));
+            return;
+        }
+        const QJsonObject root = doc.object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
             if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
-                performLogin({}, [this, remotePath, offset, accumulated, callback](bool ok, bool, const QString &err) {
+                performLogin(authGen, attemptHost, attemptUser, {},
+                             [this, remotePath, offset, accumulated, authGen, callback](bool ok, bool, const QString &err) {
                     if (!ok) {
                         if (callback)
                             callback(false, {}, err);
                         return;
                     }
-                    listFolderPage(remotePath, offset, accumulated, true, callback);
+                    listFolderPage(remotePath, offset, accumulated, true, authGen, callback);
                 });
                 return;
             }
@@ -856,16 +939,42 @@ void SynologyClient::listFolderPage(const QString &remotePath, int offset, QList
             return;
         }
 
-        const QJsonObject data = root.value(QStringLiteral("data")).toObject();
-        const QJsonArray files = m_useDriveApi ? data.value(QStringLiteral("items")).toArray()
-                                               : data.value(QStringLiteral("files")).toArray();
-        const int total = data.value(QStringLiteral("total")).toInt(static_cast<int>(files.size()));
+        // Strict shape validation: never coerce a missing/malformed items array
+        // or missing total into an empty listing, or missing files could be
+        // misread as remote deletions.
+        const QJsonValue dataVal = root.value(QStringLiteral("data"));
+        if (!dataVal.isObject()) {
+            if (callback)
+                callback(false, {}, tr("Incomplete folder listing returned by NAS."));
+            return;
+        }
+        const QJsonObject data = dataVal.toObject();
+        const QString itemsKey = m_useDriveApi ? QStringLiteral("items") : QStringLiteral("files");
+        const QJsonValue filesVal = data.value(itemsKey);
+        const QJsonValue totalVal = data.value(QStringLiteral("total"));
+        if (!filesVal.isArray() || !totalVal.isDouble()) {
+            if (callback)
+                callback(false, {}, tr("Incomplete folder listing returned by NAS."));
+            return;
+        }
+        const QJsonArray files = filesVal.toArray();
+        const qint64 total = totalVal.toInteger(-1);
+        if (total < 0 || (offset == 0 && total < files.size())) {
+            if (callback)
+                callback(false, {}, tr("Incomplete folder listing returned by NAS."));
+            return;
+        }
         for (const QJsonValue &v : files) {
+            if (!v.isObject()) {
+                if (callback)
+                    callback(false, {}, tr("Incomplete folder listing returned by NAS."));
+                return;
+            }
             accumulated.append(m_useDriveApi ? parseDriveFileObject(v.toObject(), remotePath)
                                              : parseFileObject(v.toObject()));
         }
 
-        if (offset + files.size() < total) {
+        if (static_cast<qint64>(offset) + files.size() < total) {
             if (files.isEmpty()) {
                 // Never treat a truncated listing as a complete snapshot, or
                 // missing files could be interpreted as deletions.
@@ -873,12 +982,135 @@ void SynologyClient::listFolderPage(const QString &remotePath, int offset, QList
                     callback(false, {}, tr("Incomplete folder listing returned by NAS."));
                 return;
             }
-            listFolderPage(remotePath, offset + static_cast<int>(files.size()), accumulated, retried, callback);
+            listFolderPage(remotePath, offset + static_cast<int>(files.size()), accumulated, retried, authGen, callback);
             return;
         }
 
         if (callback)
             callback(true, accumulated, {});
+    });
+}
+
+void SynologyClient::statRemoteItem(const QString &remotePath,
+                                    std::function<void(bool ok, bool exists, const RemoteItem &item, const QString &error)> callback) {
+    const QString norm = normalizeRemotePath(remotePath);
+    if (norm == QLatin1String("/")) {
+        RemoteItem rootItem;
+        rootItem.name = QStringLiteral("/");
+        rootItem.path = QStringLiteral("/");
+        rootItem.isDir = true;
+        if (callback)
+            callback(true, true, rootItem, {});
+        return;
+    }
+    statRemoteItemImpl(norm, false, m_authGeneration, std::move(callback));
+}
+
+void SynologyClient::statViaParentList(const QString &normPath,
+                                       std::function<void(bool ok, bool exists, const RemoteItem &item, const QString &error)> callback) {
+    const QString parent = parentRemotePath(normPath);
+    listFolder(parent, [normPath, callback](bool ok, const QList<RemoteItem> &items, const QString &err) {
+        if (!ok) {
+            // 408 means parent folder does not exist on the NAS -> item absent.
+            if (err == describeErrorCode(408, false)) {
+                if (callback)
+                    callback(true, false, {}, {});
+                return;
+            }
+            if (callback)
+                callback(false, false, {}, err);
+            return;
+        }
+        for (const RemoteItem &item : items) {
+            if (normalizeRemotePath(item.path) == normPath) {
+                if (callback)
+                    callback(true, true, item, {});
+                return;
+            }
+        }
+        if (callback)
+            callback(true, false, {}, {});
+    });
+}
+
+void SynologyClient::statRemoteItemImpl(const QString &remotePath, bool retried, quint64 authGen,
+                                        std::function<void(bool ok, bool exists, const RemoteItem &item, const QString &error)> callback) {
+    if (!m_useDriveApi) {
+        statViaParentList(remotePath, std::move(callback));
+        return;
+    }
+
+    const QString attemptHost = m_baseUrl;
+    const QString attemptUser = m_username;
+    const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {});
+    QNetworkReply *reply = postForm(url, {
+        {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.Files")},
+        {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.Files"), 2))},
+        {QStringLiteral("method"), QStringLiteral("get")},
+        {QStringLiteral("path"), jsonString(remotePath)},
+    }, authGen);
+
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, remotePath, retried, authGen, attemptHost, attemptUser, callback]() {
+        reply->deleteLater();
+        if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            if (callback)
+                callback(false, false, {}, tr("Connection attempt was superseded."));
+            return;
+        }
+        if (reply->error() != QNetworkReply::NoError) {
+            if (callback)
+                callback(false, false, {}, formatNetworkError(reply));
+            return;
+        }
+        QJsonParseError parseErr;
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll(), &parseErr);
+        if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+            if (callback)
+                callback(false, false, {}, tr("Incomplete folder listing returned by NAS."));
+            return;
+        }
+        const QJsonObject root = doc.object();
+        if (!root.value(QStringLiteral("success")).toBool()) {
+            const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+            if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
+                performLogin(authGen, attemptHost, attemptUser, {},
+                             [this, remotePath, authGen, callback](bool ok, bool, const QString &err) {
+                    if (!ok) {
+                        if (callback)
+                            callback(false, false, {}, err);
+                        return;
+                    }
+                    statRemoteItemImpl(remotePath, true, authGen, callback);
+                });
+                return;
+            }
+            if (code == 1002 || code == 1003 || code == 408) {
+                if (callback)
+                    callback(true, false, {}, {});
+                return;
+            }
+            if (code == 101 || code == 102 || code == 103) {
+                statViaParentList(remotePath, callback);
+                return;
+            }
+            if (callback)
+                callback(false, false, {}, describeErrorCode(code, false));
+            return;
+        }
+
+        const QJsonValue dataVal = root.value(QStringLiteral("data"));
+        if (!dataVal.isObject()) {
+            statViaParentList(remotePath, callback);
+            return;
+        }
+        const RemoteItem item = parseDriveFileObject(dataVal.toObject(), parentRemotePath(remotePath));
+        if (item.name.isEmpty()) {
+            statViaParentList(remotePath, callback);
+            return;
+        }
+        if (callback)
+            callback(true, true, item, {});
     });
 }
 
@@ -950,12 +1182,14 @@ void SynologyClient::listTreeStep(const QString &rootRemote, const QStringList &
 }
 
 void SynologyClient::createFolder(const QString &remotePath, std::function<void(bool ok, const QString &error)> callback) {
-    createFolderImpl(remotePath, false, std::move(callback));
+    createFolderImpl(remotePath, false, m_authGeneration, std::move(callback));
 }
 
-void SynologyClient::createFolderImpl(const QString &remotePath, bool retried,
+void SynologyClient::createFolderImpl(const QString &remotePath, bool retried, quint64 authGen,
                                       std::function<void(bool ok, const QString &error)> callback) {
     const QString norm = normalizeRemotePath(remotePath);
+    const QString attemptHost = m_baseUrl;
+    const QString attemptUser = m_username;
     QNetworkReply *reply = nullptr;
     if (m_useDriveApi) {
         const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {});
@@ -966,7 +1200,7 @@ void SynologyClient::createFolderImpl(const QString &remotePath, bool retried,
             {QStringLiteral("type"), jsonString(QStringLiteral("folder"))},
             {QStringLiteral("path"), jsonString(norm)},
             {QStringLiteral("conflict_action"), jsonString(QStringLiteral("version"))},
-        });
+        }, authGen);
     } else {
         const QString parent = parentRemotePath(norm);
         const QString name = baseRemoteName(norm);
@@ -979,10 +1213,15 @@ void SynologyClient::createFolderImpl(const QString &remotePath, bool retried,
             {QStringLiteral("force_parent"), QStringLiteral("true")},
         });
         reply = m_nam.get(makeRequest(url));
-        attachTlsPolicy(reply);
+        attachTlsPolicy(reply, authGen);
     }
-    connect(reply, &QNetworkReply::finished, this, [this, reply, norm, retried, callback]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, norm, retried, authGen, attemptHost, attemptUser, callback]() {
         reply->deleteLater();
+        if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            if (callback)
+                callback(false, tr("Connection attempt was superseded."));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
                 callback(false, formatNetworkError(reply));
@@ -992,13 +1231,13 @@ void SynologyClient::createFolderImpl(const QString &remotePath, bool retried,
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
             if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
-                performLogin({}, [this, norm, callback](bool ok, bool, const QString &err) {
+                performLogin(authGen, attemptHost, attemptUser, {}, [this, norm, authGen, callback](bool ok, bool, const QString &err) {
                     if (!ok) {
                         if (callback)
                             callback(false, err);
                         return;
                     }
-                    createFolderImpl(norm, true, callback);
+                    createFolderImpl(norm, true, authGen, callback);
                 });
                 return;
             }
@@ -1013,12 +1252,14 @@ void SynologyClient::createFolderImpl(const QString &remotePath, bool retried,
 
 void SynologyClient::uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
                                 qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) {
-    uploadFileImpl(localRootPath, relativePath, remotePath, localMtimeSecs, false, std::move(callback));
+    uploadFileImpl(localRootPath, relativePath, remotePath, localMtimeSecs, false, m_authGeneration, std::move(callback));
 }
 
 void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
-                                    qint64 localMtimeSecs, bool retried,
+                                    qint64 localMtimeSecs, bool retried, quint64 authGen,
                                     std::function<void(const UploadResult &result)> callback) {
+    const QString attemptHost = m_baseUrl;
+    const QString attemptUser = m_username;
     QString openErr;
     const int fd = SyncStore::openContainedReadOnly(localRootPath, relativePath, &openErr);
     if (fd < 0) {
@@ -1108,15 +1349,20 @@ void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString 
     req.setTransferTimeout(300000);
     QNetworkReply *reply = m_nam.post(req, hashingDevice);
     hashingDevice->setParent(reply);
-    attachTlsPolicy(reply);
+    attachTlsPolicy(reply, authGen);
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, hashingDevice, localRootPath, relativePath, norm, localMtimeSecs, retried, callback]() {
+            [this, reply, hashingDevice, localRootPath, relativePath, norm, localMtimeSecs, retried, authGen, attemptHost, attemptUser, callback]() {
         const qint64 sentSize = hashingDevice->bytesTransferred();
         const qint64 expectedSize = hashingDevice->expectedFileSize();
         const bool truncated = hashingDevice->wasTruncated() || (sentSize != expectedSize);
         const QString sentSha = hashingDevice->sha256Hex();
         reply->deleteLater();
+        if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            if (callback)
+                callback({false, 0, 0, {}, tr("Connection attempt was superseded."), {}, 0, {}, {}});
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError || truncated) {
             const QString err = reply->error() != QNetworkReply::NoError
                 ? formatNetworkError(reply)
@@ -1129,13 +1375,14 @@ void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString 
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
             if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
-                performLogin({}, [this, localRootPath, relativePath, norm, localMtimeSecs, callback](bool ok, bool, const QString &err) {
+                performLogin(authGen, attemptHost, attemptUser, {},
+                             [this, localRootPath, relativePath, norm, localMtimeSecs, authGen, callback](bool ok, bool, const QString &err) {
                     if (!ok) {
                         if (callback)
                             callback({false, 0, 0, {}, err, {}, 0, {}, {}});
                         return;
                     }
-                    uploadFileImpl(localRootPath, relativePath, norm, localMtimeSecs, true, callback);
+                    uploadFileImpl(localRootPath, relativePath, norm, localMtimeSecs, true, authGen, callback);
                 });
                 return;
             }
@@ -1159,13 +1406,18 @@ void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString 
 
 void SynologyClient::downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
                                   qint64 remoteMtimeSecs, bool noOverwrite,
+                                  const DownloadPrecondition &precondition,
                                   std::function<void(const DownloadResult &result)> callback) {
-    downloadFileImpl(remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, false, std::move(callback));
+    downloadFileImpl(remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, precondition,
+                     false, m_authGeneration, std::move(callback));
 }
 
 void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
-                                      qint64 remoteMtimeSecs, bool noOverwrite, bool retried,
+                                      qint64 remoteMtimeSecs, bool noOverwrite,
+                                      const DownloadPrecondition &precondition, bool retried, quint64 authGen,
                                       std::function<void(const DownloadResult &result)> callback) {
+    const QString attemptHost = m_baseUrl;
+    const QString attemptUser = m_username;
     QString leafName;
     QString dirErr;
     const int parentFd = SyncStore::openContainedParentDir(localRootPath, relativePath, true, &leafName, &dirErr);
@@ -1181,7 +1433,7 @@ void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &
         if (::fstatat(parentFd, leafUtf8.constData(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
             ::close(parentFd);
             if (callback)
-                callback({false, 0, {}, tr("A local file already exists at this path; sync first to avoid overwriting it.")});
+                callback({false, 0, {}, tr("A local file already exists at this path; sync first to avoid overwriting it."), {}, true});
             return;
         }
     }
@@ -1239,7 +1491,7 @@ void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &
             {QStringLiteral("method"), QStringLiteral("download")},
             {QStringLiteral("files"), jsonStringArray({normalizeRemotePath(remotePath)})},
             {QStringLiteral("force_download"), QStringLiteral("true")},
-        }, 300000);
+        }, authGen, 300000);
     } else {
         const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Download"), QStringLiteral("entry.cgi"), {
             {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Download")},
@@ -1251,7 +1503,7 @@ void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &
         QNetworkRequest req = makeRequest(url);
         req.setTransferTimeout(300000);
         reply = m_nam.get(req);
-        attachTlsPolicy(reply);
+        attachTlsPolicy(reply, authGen);
     }
 
     auto checkHeaders = [reply, st]() {
@@ -1295,8 +1547,15 @@ void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &
     });
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, st, checkHeaders, writeChunk, remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, retried, callback]() {
+            [this, reply, st, checkHeaders, writeChunk, remotePath, localRootPath, relativePath,
+             remoteMtimeSecs, noOverwrite, precondition, retried, authGen, attemptHost, attemptUser, callback]() {
         reply->deleteLater();
+        if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            st->cleanup(true);
+            if (callback)
+                callback({false, 0, {}, tr("Connection attempt was superseded.")});
+            return;
+        }
         checkHeaders();
         const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (reply->error() != QNetworkReply::NoError || st->writeFailed || (httpStatus != 0 && httpStatus != 200)) {
@@ -1320,13 +1579,14 @@ void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &
                 const int code = doc.object().value(QLatin1String("error")).toObject().value(QLatin1String("code")).toInt();
                 st->cleanup(true);
                 if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
-                    performLogin({}, [this, remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, callback](bool ok, bool, const QString &err) {
+                    performLogin(authGen, attemptHost, attemptUser, {},
+                                 [this, remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, precondition, authGen, callback](bool ok, bool, const QString &err) {
                         if (!ok) {
                             if (callback)
                                 callback({false, 0, {}, err});
                             return;
                         }
-                        downloadFileImpl(remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, true, callback);
+                        downloadFileImpl(remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, precondition, true, authGen, callback);
                     });
                     return;
                 }
@@ -1368,14 +1628,76 @@ void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &
         ::close(st->tmpFd);
         st->tmpFd = -1;
 
-        if (atomicRenameAt(st->parentFd, st->tmpName.constData(), st->leafUtf8.constData(), noOverwrite) != 0) {
-            const int errNo = errno;
-            const QString err = (noOverwrite && errNo == EEXIST)
+        QString preservedConflictRel;
+        if (!noOverwrite) {
+            struct stat curSt{};
+            if (::fstatat(st->parentFd, st->leafUtf8.constData(), &curSt, AT_SYMLINK_NOFOLLOW) == 0) {
+                if (S_ISLNK(curSt.st_mode)) {
+                    st->cleanup(true);
+                    if (callback)
+                        callback({false, 0, {}, tr("Could not finalize downloaded file: %1").arg(QStringLiteral("Refusing to overwrite symbolic link."))});
+                    return;
+                }
+                if (precondition.checkExisting && S_ISREG(curSt.st_mode)) {
+                    const quint64 curInode = static_cast<quint64>(curSt.st_ino);
+                    const qint64 curCtimeNs = static_cast<qint64>(curSt.st_ctim.tv_sec) * 1000000000LL
+                        + static_cast<qint64>(curSt.st_ctim.tv_nsec);
+                    const qint64 curSize = static_cast<qint64>(curSt.st_size);
+                    if (curInode != precondition.expectedInode
+                        || curCtimeNs != precondition.expectedCtimeNs
+                        || curSize != precondition.expectedSize) {
+                        // A local save occurred while this download was in flight:
+                        // atomically preserve the concurrent local bytes under a
+                        // unique no-replace conflict copy before committing.
+                        const QDateTime now = QDateTime::currentDateTimeUtc();
+                        QString copyErr;
+                        bool preserved = false;
+                        for (int attempt = 0; attempt < 64; ++attempt) {
+                            const QString cand = SyncStore::conflictCopyPath(relativePath, now, attempt);
+                            int copyErrno = 0;
+                            if (SyncStore::copyContainedFileAtomically(localRootPath, relativePath, cand,
+                                                                       &copyErr, /*noOverwrite=*/true, &copyErrno)) {
+                                preservedConflictRel = cand;
+                                preserved = true;
+                                break;
+                            }
+                            if (copyErrno != EEXIST)
+                                break;
+                        }
+                        if (!preserved) {
+                            st->cleanup(true);
+                            if (callback)
+                                callback({false, 0, {}, tr("Could not preserve concurrent local save: %1").arg(copyErr)});
+                            return;
+                        }
+                        // Re-verify the local file did not change yet again during the copy.
+                        struct stat postCopySt{};
+                        if (::fstatat(st->parentFd, st->leafUtf8.constData(), &postCopySt, AT_SYMLINK_NOFOLLOW) == 0) {
+                            const quint64 postInode = static_cast<quint64>(postCopySt.st_ino);
+                            const qint64 postCtimeNs = static_cast<qint64>(postCopySt.st_ctim.tv_sec) * 1000000000LL
+                                + static_cast<qint64>(postCopySt.st_ctim.tv_nsec);
+                            if (postInode != curInode || postCtimeNs != curCtimeNs
+                                || static_cast<qint64>(postCopySt.st_size) != curSize) {
+                                st->cleanup(true);
+                                if (callback)
+                                    callback({false, 0, {}, tr("Local file changed repeatedly during download; leaving local version untouched.")});
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        int renameErr = 0;
+        if (!SyncStore::atomicRenameAt(st->parentFd, st->tmpName.constData(), st->leafUtf8.constData(), noOverwrite, &renameErr)) {
+            const bool existed = (noOverwrite && renameErr == EEXIST);
+            const QString err = existed
                 ? tr("A local file already exists at this path; sync first to avoid overwriting it.")
-                : qt_error_string(errNo);
+                : qt_error_string(renameErr);
             st->cleanup(true);
             if (callback)
-                callback({false, 0, {}, tr("Could not finalize downloaded file: %1").arg(err)});
+                callback({false, 0, {}, tr("Could not finalize downloaded file: %1").arg(err), {}, existed});
             return;
         }
 
@@ -1383,21 +1705,22 @@ void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &
         const QString sha = QString::fromLatin1(st->hasher.result().toHex()).toLower();
         st->cleanup(false);
         if (callback)
-            callback({true, bytes, sha, {}});
+            callback({true, bytes, sha, {}, preservedConflictRel, false});
     });
 }
 
 void SynologyClient::deletePath(const QString &remotePath, bool isDir,
                                 std::function<void(bool ok, const QString &error)> callback) {
     const QString norm = normalizeRemotePath(remotePath);
+    const quint64 authGen = m_authGeneration;
     if (!isDir) {
-        sendDeleteRequest(norm, false, callback);
+        sendDeleteRequest(norm, false, authGen, callback);
         return;
     }
 
     // Never recursively delete a remote directory: check if it still contains
     // ignored or untracked children and preserve it when non-empty.
-    listFolder(norm, [this, norm, callback](bool ok, const QList<RemoteItem> &items, const QString &err) {
+    listFolder(norm, [this, norm, authGen, callback](bool ok, const QList<RemoteItem> &items, const QString &err) {
         if (!ok) {
             if (callback)
                 callback(false, err);
@@ -1408,13 +1731,15 @@ void SynologyClient::deletePath(const QString &remotePath, bool isDir,
                 callback(true, {});
             return;
         }
-        sendDeleteRequest(norm, false, callback);
+        sendDeleteRequest(norm, false, authGen, callback);
     });
 }
 
-void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried,
+void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried, quint64 authGen,
                                        std::function<void(bool ok, const QString &error)> callback) {
     const QString norm = normalizeRemotePath(remotePath);
+    const QString attemptHost = m_baseUrl;
+    const QString attemptUser = m_username;
     QNetworkReply *reply = nullptr;
     if (m_useDriveApi) {
         const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {});
@@ -1423,7 +1748,7 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried,
             {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.Files"), 2))},
             {QStringLiteral("method"), QStringLiteral("delete")},
             {QStringLiteral("files"), jsonStringArray({norm})},
-        });
+        }, authGen);
     } else {
         const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Delete"), QStringLiteral("entry.cgi"), {
             {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Delete")},
@@ -1433,11 +1758,16 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried,
             {QStringLiteral("recursive"), QStringLiteral("false")},
         });
         reply = m_nam.get(makeRequest(url));
-        attachTlsPolicy(reply);
+        attachTlsPolicy(reply, authGen);
     }
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, norm, retried, callback]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, norm, retried, authGen, attemptHost, attemptUser, callback]() {
         reply->deleteLater();
+        if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
+            if (callback)
+                callback(false, tr("Connection attempt was superseded."));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
                 callback(false, formatNetworkError(reply));
@@ -1447,19 +1777,19 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried,
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
             if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
-                performLogin({}, [this, norm, callback](bool ok, bool, const QString &err) {
+                performLogin(authGen, attemptHost, attemptUser, {}, [this, norm, authGen, callback](bool ok, bool, const QString &err) {
                     if (!ok) {
                         if (callback)
                             callback(false, err);
                         return;
                     }
-                    sendDeleteRequest(norm, true, callback);
+                    sendDeleteRequest(norm, true, authGen, callback);
                 });
                 return;
             }
-            // 408 (FileStation) / 1002 (Drive) mean the path is already gone on
-            // the NAS; 900 and other errors are real deletion failures.
-            if (code == 408 || (m_useDriveApi && code == 1002)) {
+            // 408 (FileStation) / 1002 or 1003 (Drive) mean the path is already
+            // gone on the NAS; 900 and other errors are real deletion failures.
+            if (code == 408 || (m_useDriveApi && (code == 1002 || code == 1003))) {
                 if (callback)
                     callback(true, {});
                 return;
@@ -1470,7 +1800,7 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried,
         }
         const QString asyncTaskId = root.value(QStringLiteral("data")).toObject().value(QStringLiteral("async_task_id")).toString();
         if (m_useDriveApi && !asyncTaskId.isEmpty() && m_apis.contains(QStringLiteral("SYNO.SynologyDrive.Tasks"))) {
-            waitForDriveTask(asyncTaskId, 20, callback);
+            waitForDriveTask(asyncTaskId, norm, 20, authGen, callback);
             return;
         }
         if (callback)
@@ -1478,8 +1808,13 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried,
     });
 }
 
-void SynologyClient::waitForDriveTask(const QString &taskId, int remainingAttempts,
-                                      std::function<void(bool ok, const QString &error)> callback) {
+void SynologyClient::waitForDriveTask(const QString &taskId, const QString &deletedPath, int remainingAttempts,
+                                      quint64 authGen, std::function<void(bool ok, const QString &error)> callback) {
+    if (authGen != m_authGeneration) {
+        if (callback)
+            callback(false, tr("Connection attempt was superseded."));
+        return;
+    }
     if (remainingAttempts <= 0) {
         if (callback)
             callback(true, {});
@@ -1489,11 +1824,16 @@ void SynologyClient::waitForDriveTask(const QString &taskId, int remainingAttemp
     QNetworkReply *reply = postForm(url, {
         {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.Tasks")},
         {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.Tasks"), 1))},
-        {QStringLiteral("method"), QStringLiteral("status")},
+        {QStringLiteral("method"), QStringLiteral("get")},
         {QStringLiteral("task_id"), jsonString(taskId)},
-    }, 15000);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, taskId, remainingAttempts, callback]() {
+    }, authGen, 15000);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, taskId, deletedPath, remainingAttempts, authGen, callback]() {
         reply->deleteLater();
+        if (authGen != m_authGeneration) {
+            if (callback)
+                callback(false, tr("Connection attempt was superseded."));
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
                 callback(true, {});
@@ -1502,6 +1842,32 @@ void SynologyClient::waitForDriveTask(const QString &taskId, int remainingAttemp
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (root.contains(QLatin1String("success")) && !root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+            // DSM prunes completed async task records quickly (code 1000) or may
+            // lack the task-get endpoint (code 103); confirm removal via stat.
+            if (code == 1000 || code == 103) {
+                statRemoteItem(deletedPath, [this, taskId, deletedPath, remainingAttempts, authGen, callback](
+                                                bool statOk, bool exists, const RemoteItem &, const QString &statErr) {
+                    if (!statOk) {
+                        if (callback)
+                            callback(false, statErr);
+                        return;
+                    }
+                    if (!exists) {
+                        if (callback)
+                            callback(true, {});
+                        return;
+                    }
+                    if (remainingAttempts > 1) {
+                        QTimer::singleShot(150, this, [this, taskId, deletedPath, remainingAttempts, authGen, callback]() {
+                            waitForDriveTask(taskId, deletedPath, remainingAttempts - 1, authGen, callback);
+                        });
+                        return;
+                    }
+                    if (callback)
+                        callback(false, tr("Remote delete task failed on the NAS."));
+                });
+                return;
+            }
             if (callback)
                 callback(false, describeErrorCode(code, false));
             return;
@@ -1516,8 +1882,8 @@ void SynologyClient::waitForDriveTask(const QString &taskId, int remainingAttemp
             return;
         }
         if (hasMore || status == QLatin1String("in_progress") || status == QLatin1String("running")) {
-            QTimer::singleShot(150, this, [this, taskId, remainingAttempts, callback]() {
-                waitForDriveTask(taskId, remainingAttempts - 1, callback);
+            QTimer::singleShot(150, this, [this, taskId, deletedPath, remainingAttempts, authGen, callback]() {
+                waitForDriveTask(taskId, deletedPath, remainingAttempts - 1, authGen, callback);
             });
             return;
         }

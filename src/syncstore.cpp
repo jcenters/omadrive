@@ -17,7 +17,12 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1 << 0)
+#endif
 
 namespace {
 
@@ -107,6 +112,113 @@ bool scanDirFd(int dirFd, const QString &relPrefix, const QStringList &ignorePat
 
     ::closedir(dir);
     return true;
+}
+
+bool verifyCacheStrictlyCleanFd(int dirFd, const QString &relPrefix, const SyncManifest &manifest) {
+    const int dupFd = ::fcntl(dirFd, F_DUPFD_CLOEXEC, 0);
+    if (dupFd < 0)
+        return false;
+    DIR *dir = ::fdopendir(dupFd);
+    if (!dir) {
+        ::close(dupFd);
+        return false;
+    }
+
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = ::readdir(dir);
+        if (!ent) {
+            const bool ok = (errno == 0);
+            ::closedir(dir);
+            return ok;
+        }
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0)
+            continue;
+
+        const QString name = QString::fromUtf8(ent->d_name);
+        const QString rel = relPrefix.isEmpty() ? name : (relPrefix + QLatin1Char('/') + name);
+        // Never skip ignored, temporary, or oddly-named entries during cache
+        // retirement: anything outside our strict manifest verification must be
+        // rescued rather than deleted.
+        if (!SyncStore::isSafeRelativePath(rel)) {
+            ::closedir(dir);
+            return false;
+        }
+
+        struct stat st{};
+        if (::fstatat(dirFd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            ::closedir(dir);
+            return false;
+        }
+
+        if (S_ISLNK(st.st_mode)) {
+            ::closedir(dir);
+            return false;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            const int childFd = ::openat(dirFd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (childFd < 0) {
+                ::closedir(dir);
+                return false;
+            }
+            const bool ok = verifyCacheStrictlyCleanFd(childFd, rel, manifest);
+            ::close(childFd);
+            if (!ok) {
+                ::closedir(dir);
+                return false;
+            }
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            ::closedir(dir);
+            return false;
+        }
+
+        if (!manifest.contains(rel)) {
+            ::closedir(dir);
+            return false;
+        }
+        const SyncEntry &base = manifest.value(rel);
+        if (base.isDir || base.contentSha256.isEmpty()) {
+            ::closedir(dir);
+            return false;
+        }
+
+        const int fd = ::openat(dirFd, ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            ::closedir(dir);
+            return false;
+        }
+        struct stat fst{};
+        if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+            ::close(fd);
+            ::closedir(dir);
+            return false;
+        }
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        char buf[64 * 1024];
+        qint64 total = 0;
+        bool readOk = true;
+        for (;;) {
+            const ssize_t n = ::read(fd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                readOk = false;
+                break;
+            }
+            if (n == 0)
+                break;
+            hash.addData(QByteArrayView(buf, n));
+            total += n;
+        }
+        ::close(fd);
+        const QString diskSha = QString::fromLatin1(hash.result().toHex()).toLower();
+        if (!readOk || total != base.size || diskSha != base.contentSha256) {
+            ::closedir(dir);
+            return false;
+        }
+    }
 }
 
 } // namespace
@@ -521,6 +633,21 @@ bool SyncStore::isSafeRelativePath(const QString &relativePath) {
     return true;
 }
 
+QString SyncStore::conflictCopyPath(const QString &relativePath, const QDateTime &when, int attempt) {
+    const QFileInfo info(relativePath);
+    const QString dir = info.path();
+    const QString base = info.completeBaseName();
+    const QString ext = info.suffix();
+    const QString stamp = when.toUTC().toString(QStringLiteral("yyyy-MM-dd HHmmss"));
+    const QString suffixTag = attempt > 0
+        ? QStringLiteral("%1-%2").arg(stamp).arg(attempt + 1)
+        : stamp;
+    const QString fileName = ext.isEmpty()
+        ? QStringLiteral("%1 (conflict %2)").arg(base, suffixTag)
+        : QStringLiteral("%1 (conflict %2).%3").arg(base, suffixTag, ext);
+    return (dir.isEmpty() || dir == QLatin1String(".")) ? fileName : (dir + QLatin1Char('/') + fileName);
+}
+
 QString SyncStore::resolveContainedPath(const QString &rootPath, const QString &relativePath) {
     if (rootPath.isEmpty() || !isSafeRelativePath(relativePath))
         return {};
@@ -681,8 +808,44 @@ bool SyncStore::removeContained(const QString &rootPath, const QString &relative
     return false;
 }
 
+bool SyncStore::atomicRenameAt(int parentFd, const char *oldName, const char *newName,
+                               bool noOverwrite, int *errnoOut) {
+    if (errnoOut)
+        *errnoOut = 0;
+    if (!noOverwrite) {
+        if (::renameat(parentFd, oldName, parentFd, newName) == 0)
+            return true;
+        if (errnoOut)
+            *errnoOut = errno;
+        return false;
+    }
+
+#ifdef SYS_renameat2
+    if (::syscall(SYS_renameat2, parentFd, oldName, parentFd, newName, RENAME_NOREPLACE) == 0)
+        return true;
+    const int err = errno;
+    if (err != ENOSYS && err != EINVAL) {
+        if (errnoOut)
+            *errnoOut = err;
+        return false;
+    }
+#endif
+    // Fallback on filesystems without renameat2(RENAME_NOREPLACE): linkat
+    // atomically fails with EEXIST if the destination already exists.
+    if (::linkat(parentFd, oldName, parentFd, newName, 0) != 0) {
+        if (errnoOut)
+            *errnoOut = errno;
+        return false;
+    }
+    ::unlinkat(parentFd, oldName, 0);
+    return true;
+}
+
 bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QString &srcRelPath,
-                                            const QString &dstRelPath, QString *error) {
+                                            const QString &dstRelPath, QString *error,
+                                            bool noOverwrite, int *errnoOut) {
+    if (errnoOut)
+        *errnoOut = 0;
     const int srcFd = openContainedReadOnly(rootPath, srcRelPath, error);
     if (srcFd < 0)
         return false;
@@ -700,6 +863,8 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
         const int err = errno;
         ::close(srcFd);
         ::close(dstParentFd);
+        if (errnoOut)
+            *errnoOut = err;
         if (error)
             *error = qt_error_string(err);
         return false;
@@ -712,6 +877,8 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
         if (n < 0) {
             if (errno == EINTR)
                 continue;
+            if (errnoOut)
+                *errnoOut = errno;
             if (error)
                 *error = qt_error_string(errno);
             ok = false;
@@ -725,6 +892,8 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
             if (w < 0) {
                 if (errno == EINTR)
                     continue;
+                if (errnoOut)
+                    *errnoOut = errno;
                 if (error)
                     *error = qt_error_string(errno);
                 ok = false;
@@ -737,6 +906,8 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
     }
 
     if (ok && ::fsync(dstFd) != 0) {
+        if (errnoOut)
+            *errnoOut = errno;
         if (error)
             *error = qt_error_string(errno);
         ok = false;
@@ -745,9 +916,14 @@ bool SyncStore::copyContainedFileAtomically(const QString &rootPath, const QStri
     ::close(dstFd);
 
     const QByteArray dstLeafUtf8 = dstLeaf.toUtf8();
-    if (!ok || ::renameat(dstParentFd, tmpName.constData(), dstParentFd, dstLeafUtf8.constData()) != 0) {
-        if (ok && error)
-            *error = qt_error_string(errno);
+    int renameErr = 0;
+    if (!ok || !atomicRenameAt(dstParentFd, tmpName.constData(), dstLeafUtf8.constData(), noOverwrite, &renameErr)) {
+        if (ok) {
+            if (errnoOut)
+                *errnoOut = renameErr;
+            if (error)
+                *error = qt_error_string(renameErr);
+        }
         ::unlinkat(dstParentFd, tmpName.constData(), 0);
         ::close(dstParentFd);
         return false;
@@ -784,7 +960,8 @@ QString SyncStore::sha256ContainedFile(const QString &rootPath, const QString &r
 }
 
 bool SyncStore::statContainedFile(const QString &rootPath, const QString &relativePath,
-                                  qint64 *mtimeSecsOut, quint64 *inodeOut, qint64 *ctimeNsOut) {
+                                  qint64 *mtimeSecsOut, quint64 *inodeOut, qint64 *ctimeNsOut,
+                                  qint64 *sizeOut) {
     QString leaf;
     const int dirFd = openContainedParentDir(rootPath, relativePath, false, &leaf);
     if (dirFd < 0)
@@ -803,6 +980,8 @@ bool SyncStore::statContainedFile(const QString &rootPath, const QString &relati
         *ctimeNsOut = static_cast<qint64>(st.st_ctim.tv_sec) * 1000000000LL
             + static_cast<qint64>(st.st_ctim.tv_nsec);
     }
+    if (sizeOut)
+        *sizeOut = static_cast<qint64>(st.st_size);
     return true;
 }
 
@@ -880,6 +1059,51 @@ bool SyncStore::saveConfig(const ServerConfig &server, const QList<SyncTask> &ta
     return writeJsonAtomically(path, QJsonDocument(root).toJson(QJsonDocument::Indented), error);
 }
 
+std::unique_ptr<QLockFile> SyncStore::lockConfig(int timeoutMs) const {
+    if (!ensurePrivateDir(m_configDir))
+        return {};
+    auto lock = std::make_unique<QLockFile>(QDir(m_configDir).filePath(QStringLiteral("config.lock")));
+    lock->setStaleLockTime(30000);
+    if (!lock->tryLock(timeoutMs))
+        return {};
+    return lock;
+}
+
+bool SyncStore::mutateConfig(const std::function<bool(ServerConfig *, QList<SyncTask> *)> &fn,
+                             QString *error) const {
+    auto lock = lockConfig(5000);
+    if (!lock) {
+        if (error)
+            *error = QStringLiteral("Configuration is locked by another process.");
+        return false;
+    }
+    ServerConfig server;
+    QList<SyncTask> tasks;
+    if (!loadConfig(&server, &tasks, error))
+        return false;
+    if (!fn(&server, &tasks))
+        return true;
+    return saveConfig(server, tasks, error);
+}
+
+bool SyncStore::updateTaskStatus(const QString &taskId, const QString &lastSyncAt,
+                                 const QString &lastStatus, const QString &lastError,
+                                 QString *error) const {
+    return mutateConfig([&](ServerConfig *, QList<SyncTask> *tasks) {
+        for (SyncTask &t : *tasks) {
+            if (t.id == taskId) {
+                if (!lastSyncAt.isEmpty())
+                    t.lastSyncAt = lastSyncAt;
+                t.lastStatus = lastStatus;
+                t.lastError = lastError;
+                return true;
+            }
+        }
+        // Task was removed by another process — do not resurrect it.
+        return false;
+    }, error);
+}
+
 std::unique_ptr<QLockFile> SyncStore::lockTask(const QString &taskId, int timeoutMs) const {
     if (!isSafeTaskId(taskId))
         return {};
@@ -940,13 +1164,89 @@ bool SyncStore::saveManifest(const QString &taskId, const SyncManifest &manifest
     return writeJsonAtomically(path, QJsonDocument(root).toJson(QJsonDocument::Compact), error);
 }
 
-void SyncStore::removeManifest(const QString &taskId) const {
-    if (!isSafeTaskId(taskId))
-        return;
+bool SyncStore::removeManifest(const QString &taskId, QString *error) const {
+    if (!isSafeTaskId(taskId)) {
+        if (error)
+            *error = QStringLiteral("Invalid task identifier.");
+        return false;
+    }
     // Acquire the task lock before removing state and never manually unlink
     // the .lock file so another process holding it cannot be bypassed.
     auto lock = lockTask(taskId, 2000);
+    if (!lock) {
+        if (error)
+            *error = QStringLiteral("Another process is currently syncing this folder.");
+        return false;
+    }
     QFile::remove(QDir(m_configDir).filePath(QStringLiteral("state/%1.json").arg(taskId)));
+    QFile::remove(QDir(m_configDir).filePath(QStringLiteral("state/%1.deletes.json").arg(taskId)));
+    return true;
+}
+
+QSet<QString> SyncStore::loadPendingDeletes(const QString &taskId) const {
+    QSet<QString> result;
+    if (!isSafeTaskId(taskId))
+        return result;
+    const QString path = QDir(m_configDir).filePath(QStringLiteral("state/%1.deletes.json").arg(taskId));
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return result;
+    const QJsonArray arr = QJsonDocument::fromJson(file.readAll()).array();
+    for (const QJsonValue &v : arr) {
+        const QString rel = v.toString();
+        if (isSafeRelativePath(rel))
+            result.insert(rel);
+    }
+    return result;
+}
+
+bool SyncStore::recordPendingDelete(const QString &taskId, const QString &relativePath, QString *error) const {
+    if (!isSafeTaskId(taskId) || !isSafeRelativePath(relativePath))
+        return false;
+    const QString stateDir = QDir(m_configDir).filePath(QStringLiteral("state"));
+    if (!ensurePrivateDir(stateDir))
+        return false;
+    QLockFile lock(QDir(stateDir).filePath(QStringLiteral("%1.deletes.lock").arg(taskId)));
+    lock.setStaleLockTime(10000);
+    if (!lock.tryLock(3000)) {
+        if (error)
+            *error = QStringLiteral("Could not lock pending-delete state.");
+        return false;
+    }
+    QSet<QString> deletes = loadPendingDeletes(taskId);
+    deletes.insert(relativePath);
+    QJsonArray arr;
+    for (const QString &rel : deletes)
+        arr.append(rel);
+    const QString path = QDir(stateDir).filePath(QStringLiteral("%1.deletes.json").arg(taskId));
+    return writeJsonAtomically(path, QJsonDocument(arr).toJson(QJsonDocument::Compact), error);
+}
+
+bool SyncStore::clearPendingDelete(const QString &taskId, const QString &relativePath, QString *error) const {
+    if (!isSafeTaskId(taskId) || !isSafeRelativePath(relativePath))
+        return false;
+    const QString stateDir = QDir(m_configDir).filePath(QStringLiteral("state"));
+    const QString path = QDir(stateDir).filePath(QStringLiteral("%1.deletes.json").arg(taskId));
+    if (!QFileInfo::exists(path))
+        return true;
+    QLockFile lock(QDir(stateDir).filePath(QStringLiteral("%1.deletes.lock").arg(taskId)));
+    lock.setStaleLockTime(10000);
+    if (!lock.tryLock(3000)) {
+        if (error)
+            *error = QStringLiteral("Could not lock pending-delete state.");
+        return false;
+    }
+    QSet<QString> deletes = loadPendingDeletes(taskId);
+    if (!deletes.remove(relativePath))
+        return true;
+    if (deletes.isEmpty()) {
+        QFile::remove(path);
+        return true;
+    }
+    QJsonArray arr;
+    for (const QString &rel : deletes)
+        arr.append(rel);
+    return writeJsonAtomically(path, QJsonDocument(arr).toJson(QJsonDocument::Compact), error);
 }
 
 QString SyncStore::retireTaskCache(const QString &taskId, const SyncManifest &manifest) const {
@@ -954,45 +1254,59 @@ QString SyncStore::retireTaskCache(const QString &taskId, const SyncManifest &ma
     if (cache.isEmpty() || !QDir(cache).exists())
         return {};
 
-    const LocalScanResult scanned = scanLocalDirectory(cache, {});
-    bool hasUnsynced = !scanned.complete;
-    if (!hasUnsynced) {
-        for (auto it = scanned.entries.begin(); it != scanned.entries.end(); ++it) {
-            if (it.value().isDir)
-                continue;
-            if (!manifest.contains(it.key())) {
-                hasUnsynced = true;
-                break;
-            }
-            const SyncEntry &base = manifest.value(it.key());
-            if (base.contentSha256.isEmpty()) {
-                hasUnsynced = true;
-                break;
-            }
-            qint64 diskSize = 0;
-            const QString diskSha = sha256ContainedFile(cache, it.key(), &diskSize);
-            if (diskSha.isEmpty() || diskSize != base.size || diskSha != base.contentSha256) {
-                hasUnsynced = true;
-                break;
-            }
-        }
+    const QByteArray cacheUtf8 = QDir::cleanPath(cache).toUtf8();
+    const int cacheFd = ::open(cacheUtf8.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    bool clean = false;
+    if (cacheFd >= 0) {
+        clean = verifyCacheStrictlyCleanFd(cacheFd, {}, manifest);
+        ::close(cacheFd);
     }
 
-    if (!hasUnsynced) {
+    if (clean) {
         QDir(cache).removeRecursively();
         return {};
     }
 
     // Preserve the entire cache directory intact in a private recovery folder
-    // so zero unuploaded FUSE edits can ever be lost.
+    // so zero unuploaded FUSE edits, symlinks, or untracked entries can be lost.
     const QString stamp = QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss"));
     const QString recoveryRoot = QDir(m_configDir).filePath(QStringLiteral("recovered"));
     if (!ensurePrivateDir(recoveryRoot))
         return cache;
-    const QString dest = QDir(recoveryRoot).filePath(QStringLiteral("%1-%2").arg(taskId, stamp));
-    if (QDir().rename(cache, dest))
-        return dest;
+    for (int suffix = 0; suffix < 64; ++suffix) {
+        const QString name = suffix == 0
+            ? QStringLiteral("%1-%2").arg(taskId, stamp)
+            : QStringLiteral("%1-%2-%3").arg(taskId, stamp).arg(suffix + 1);
+        const QString dest = QDir(recoveryRoot).filePath(name);
+        if (QFileInfo::exists(dest))
+            continue;
+        if (QDir().rename(cache, dest))
+            return dest;
+    }
     return cache;
+}
+
+bool SyncStore::retireTaskState(const QString &taskId, QString *rescuedPathOut, QString *error) const {
+    if (rescuedPathOut)
+        rescuedPathOut->clear();
+    if (!isSafeTaskId(taskId)) {
+        if (error)
+            *error = QStringLiteral("Invalid task identifier.");
+        return false;
+    }
+    auto lock = lockTask(taskId, 2000);
+    if (!lock) {
+        if (error)
+            *error = QStringLiteral("Another process is currently syncing this folder.");
+        return false;
+    }
+    const SyncManifest manifest = loadManifest(taskId);
+    const QString rescued = retireTaskCache(taskId, manifest);
+    if (rescuedPathOut)
+        *rescuedPathOut = rescued;
+    QFile::remove(QDir(m_configDir).filePath(QStringLiteral("state/%1.json").arg(taskId)));
+    QFile::remove(QDir(m_configDir).filePath(QStringLiteral("state/%1.deletes.json").arg(taskId)));
+    return true;
 }
 
 QList<ActivityEvent> SyncStore::loadActivity(int maxCount) const {

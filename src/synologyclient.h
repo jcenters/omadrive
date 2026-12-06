@@ -23,11 +23,20 @@ struct UploadResult {
     QString remoteHash = {};
 };
 
+struct DownloadPrecondition {
+    bool checkExisting = false;
+    quint64 expectedInode = 0;
+    qint64 expectedCtimeNs = 0;
+    qint64 expectedSize = -1;
+};
+
 struct DownloadResult {
     bool ok = false;
     qint64 size = 0;
-    QString sha256;
-    QString error;
+    QString sha256 = {};
+    QString error = {};
+    QString preservedConflictRel = {};
+    bool existedConflict = false;
 };
 
 class RemoteClient : public QObject {
@@ -55,6 +64,8 @@ public:
     virtual void listShares(std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) = 0;
     virtual void listFolder(const QString &remotePath,
                             std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) = 0;
+    virtual void statRemoteItem(const QString &remotePath,
+                                std::function<void(bool ok, bool exists, const RemoteItem &item, const QString &error)> callback) = 0;
     virtual void listTree(const QString &remotePath, const QStringList &ignorePatterns,
                           std::function<void(bool ok, const SyncManifest &manifest, const QString &error)> callback) = 0;
 
@@ -64,7 +75,14 @@ public:
                             qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) = 0;
     virtual void downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
                               qint64 remoteMtimeSecs, bool noOverwrite,
+                              const DownloadPrecondition &precondition,
                               std::function<void(const DownloadResult &result)> callback) = 0;
+    void downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
+                      qint64 remoteMtimeSecs, bool noOverwrite,
+                      std::function<void(const DownloadResult &result)> callback) {
+        downloadFile(remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite,
+                     DownloadPrecondition{}, std::move(callback));
+    }
     virtual void deletePath(const QString &remotePath, bool isDir,
                             std::function<void(bool ok, const QString &error)> callback) = 0;
 };
@@ -93,6 +111,8 @@ public:
     void listShares(std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) override;
     void listFolder(const QString &remotePath,
                     std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) override;
+    void statRemoteItem(const QString &remotePath,
+                        std::function<void(bool ok, bool exists, const RemoteItem &item, const QString &error)> callback) override;
     void listTree(const QString &remotePath, const QStringList &ignorePatterns,
                   std::function<void(bool ok, const SyncManifest &manifest, const QString &error)> callback) override;
 
@@ -100,12 +120,15 @@ public:
                       std::function<void(bool ok, const QString &error)> callback) override;
     void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
                     qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) override;
+    using RemoteClient::downloadFile;
     void downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
                       qint64 remoteMtimeSecs, bool noOverwrite,
+                      const DownloadPrecondition &precondition,
                       std::function<void(const DownloadResult &result)> callback) override;
     void deletePath(const QString &remotePath, bool isDir,
                     std::function<void(bool ok, const QString &error)> callback) override;
 
+    static QByteArray encodeFormFields(const QList<QPair<QString, QString>> &fields);
     static QString normalizeHost(const QString &host);
     static QString describeErrorCode(int code, bool isAuth);
     static bool isValidApiPath(const QString &path);
@@ -123,35 +146,43 @@ private:
     QUrl apiUrl(const QString &apiName, const QString &fallbackPath, const QList<QPair<QString, QString>> &params) const;
     int apiVersion(const QString &apiName, int preferredMax) const;
     QNetworkRequest makeRequest(const QUrl &url) const;
-    void attachTlsPolicy(QNetworkReply *reply);
+    void attachTlsPolicy(QNetworkReply *reply, quint64 authGen);
     QString formatNetworkError(QNetworkReply *reply) const;
     void clearSensitiveAuth();
 
-    void discoverApis(std::function<void(bool ok, const QString &error)> callback);
-    void performLogin(const QString &otpCode,
+    void discoverApis(quint64 authGen, const QString &attemptHost, const QString &attemptUser,
+                      std::function<void(bool ok, const QString &error)> callback);
+    void performLogin(quint64 authGen, const QString &attemptHost, const QString &attemptUser,
+                      const QString &otpCode,
                       std::function<void(bool ok, bool otpRequired, const QString &error)> callback);
-    void listSharesImpl(bool retried,
+    void listSharesImpl(bool retried, quint64 authGen,
                         std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback);
-    void listFolderPage(const QString &remotePath, int offset, QList<RemoteItem> accumulated, bool retried,
+    void listFolderPage(const QString &remotePath, int offset, QList<RemoteItem> accumulated, bool retried, quint64 authGen,
                         std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback);
+    void statRemoteItemImpl(const QString &remotePath, bool retried, quint64 authGen,
+                            std::function<void(bool ok, bool exists, const RemoteItem &item, const QString &error)> callback);
+    void statViaParentList(const QString &normPath,
+                           std::function<void(bool ok, bool exists, const RemoteItem &item, const QString &error)> callback);
     void listTreeStep(const QString &rootRemote, const QStringList &ignorePatterns, QStringList pendingDirs,
                       QSet<QString> visitedDirs, SyncManifest accumulated,
                       std::function<void(bool ok, const SyncManifest &manifest, const QString &error)> callback);
-    void createFolderImpl(const QString &remotePath, bool retried,
+    void createFolderImpl(const QString &remotePath, bool retried, quint64 authGen,
                           std::function<void(bool ok, const QString &error)> callback);
     void uploadFileImpl(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
-                        qint64 localMtimeSecs, bool retried,
+                        qint64 localMtimeSecs, bool retried, quint64 authGen,
                         std::function<void(const UploadResult &result)> callback);
     void downloadFileImpl(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
-                          qint64 remoteMtimeSecs, bool noOverwrite, bool retried,
+                          qint64 remoteMtimeSecs, bool noOverwrite, const DownloadPrecondition &precondition,
+                          bool retried, quint64 authGen,
                           std::function<void(const DownloadResult &result)> callback);
-    void sendDeleteRequest(const QString &remotePath, bool retried,
+    void sendDeleteRequest(const QString &remotePath, bool retried, quint64 authGen,
                            std::function<void(bool ok, const QString &error)> callback);
-    void waitForDriveTask(const QString &taskId, int remainingAttempts,
+    void waitForDriveTask(const QString &taskId, const QString &deletedPath, int remainingAttempts, quint64 authGen,
                           std::function<void(bool ok, const QString &error)> callback);
-    QNetworkReply *postForm(const QUrl &url, const QList<QPair<QString, QString>> &fields, int timeoutMs = 60000);
+    QNetworkReply *postForm(const QUrl &url, const QList<QPair<QString, QString>> &fields, quint64 authGen, int timeoutMs = 60000);
 
     QNetworkAccessManager m_nam;
+    quint64 m_authGeneration = 0;
     QString m_baseUrl;
     QString m_username;
     QString m_password;

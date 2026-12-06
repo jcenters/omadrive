@@ -29,6 +29,10 @@ Backend::Backend(const QString &configDir, const QString &cacheDir,
     if (!m_tasks.isEmpty())
         m_selectedTaskIndex = 0;
 
+    m_engine->setActiveWriterChecker([this](const QString &taskId, const QString &relativePath) {
+        return m_mount && m_mount->hasActiveWriter(taskId, relativePath);
+    });
+
     connect(m_engine, &SyncEngine::syncingChanged, this, &Backend::syncStateChanged);
     connect(m_engine, &SyncEngine::progressChanged, this, &Backend::syncStateChanged);
     connect(m_engine, &SyncEngine::activityLogged, this, &Backend::appendActivity);
@@ -37,6 +41,7 @@ Backend::Backend(const QString &configDir, const QString &cacheDir,
         rebuildSelectedFiles();
     });
     connect(m_engine, &SyncEngine::localChangeDetected, this, [this](const QString &taskId) {
+        reloadConfigFromDisk();
         if (!m_server.autoSync || !connected())
             return;
         const int idx = findTaskIndex(taskId);
@@ -54,6 +59,10 @@ Backend::Backend(const QString &configDir, const QString &cacheDir,
     });
 
     connect(&m_remoteCheckTimer, &QTimer::timeout, this, [this]() {
+        reloadConfigFromDisk();
+        m_engine->watchTasks(m_tasks);
+        reconcileMounts();
+        updateRemoteTimer();
         if (connected() && !syncing() && m_server.autoSync)
             syncAll();
     });
@@ -160,18 +169,26 @@ void Backend::reconcileMounts() {
 }
 
 void Backend::connectStoredCredentials(std::function<void(bool ok, const QString &error)> callback) {
+    reloadConfigFromDisk();
     if (!m_server.isConfigured()) {
         if (callback)
             callback(false, tr("No Synology NAS is configured."));
         return;
     }
 
+    const quint64 gen = ++m_connectGeneration;
+    const ServerConfig targetServer = m_server;
     m_connecting = true;
     m_connectionError.clear();
     emit connectionChanged();
 
-    m_credentials->loadPassword(m_server.host, m_server.username,
-                                [this, callback](const QString &password, const QString &) {
+    m_credentials->loadPassword(targetServer.host, targetServer.username,
+                                [this, gen, targetServer, callback](const QString &password, const QString &) {
+        if (gen != m_connectGeneration) {
+            if (callback)
+                callback(false, tr("Connection attempt was superseded."));
+            return;
+        }
         if (password.isEmpty()) {
             m_connecting = false;
             emit connectionChanged();
@@ -179,22 +196,41 @@ void Backend::connectStoredCredentials(std::function<void(bool ok, const QString
                 callback(false, tr("Enter your NAS password to reconnect."));
             return;
         }
-        m_credentials->loadPassword(m_server.host, QStringLiteral("did:") + m_server.username,
-                                    [this, pwCopy = QString(password), callback](const QString &deviceId, const QString &) mutable {
-            const QString effDevName = m_server.deviceName.trimmed().isEmpty()
+        m_credentials->loadPassword(targetServer.host, QStringLiteral("did:") + targetServer.username,
+                                    [this, gen, targetServer, pwCopy = QString(password), callback](const QString &deviceId, const QString &) mutable {
+            if (gen != m_connectGeneration) {
+                pwCopy.fill(QChar('\0'));
+                if (callback)
+                    callback(false, tr("Connection attempt was superseded."));
+                return;
+            }
+            const QString effDevName = targetServer.deviceName.trimmed().isEmpty()
                 ? QStringLiteral("omadrive")
-                : m_server.deviceName.trimmed();
-            m_client->configure(m_server.host, m_server.username, pwCopy, m_server.verifyTls,
-                                m_server.pinnedCertSha256, deviceId, effDevName);
+                : targetServer.deviceName.trimmed();
+            m_client->configure(targetServer.host, targetServer.username, pwCopy, targetServer.verifyTls,
+                                targetServer.pinnedCertSha256, deviceId, effDevName);
             pwCopy.fill(QChar('\0'));
-            m_client->connectServer({}, [this, callback](bool ok, bool otpReq, const QString &err) {
+            m_client->connectServer({}, [this, gen, targetServer, callback](bool ok, bool otpReq, const QString &err) {
+                if (gen != m_connectGeneration) {
+                    if (callback)
+                        callback(false, tr("Connection attempt was superseded."));
+                    return;
+                }
                 m_connecting = false;
                 m_otpRequired = otpReq;
                 m_connectionError = ok ? QString() : err;
-                if (ok && !m_server.verifyTls && !m_client->pinnedCertSha256().isEmpty()
-                    && m_server.pinnedCertSha256 != m_client->pinnedCertSha256()) {
-                    m_server.pinnedCertSha256 = m_client->pinnedCertSha256();
-                    saveState();
+                if (ok && !targetServer.verifyTls && !m_client->pinnedCertSha256().isEmpty()
+                    && targetServer.pinnedCertSha256 != m_client->pinnedCertSha256()) {
+                    const QString newPin = m_client->pinnedCertSha256();
+                    m_store.mutateConfig([&](ServerConfig *srv, QList<SyncTask> *) {
+                        if (SynologyClient::normalizeHost(srv->host) == SynologyClient::normalizeHost(targetServer.host)
+                            && srv->username == targetServer.username) {
+                            srv->pinnedCertSha256 = newPin;
+                            return true;
+                        }
+                        return false;
+                    });
+                    reloadConfigFromDisk();
                 }
                 emit connectionChanged();
                 updateRemoteTimer();
@@ -240,6 +276,7 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
         return;
     }
 
+    const quint64 gen = ++m_connectGeneration;
     m_connecting = true;
     m_connectionError.clear();
     m_otpRequired = false;
@@ -249,7 +286,11 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
     }
     emit connectionChanged();
 
-    auto doLogin = [this, normHost, user, otpCode, verifyTls, trustPendingCert](QString pw) {
+    auto doLogin = [this, gen, normHost, user, otpCode, verifyTls, trustPendingCert](QString pw) {
+        if (gen != m_connectGeneration) {
+            pw.fill(QChar('\0'));
+            return;
+        }
         QString effectivePin;
         if (!verifyTls) {
             if (trustPendingCert && normHost == m_pendingCertHost && !m_pendingCertSha256.isEmpty())
@@ -260,9 +301,17 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
 
         const QString devName = !m_server.deviceName.isEmpty() ? m_server.deviceName : QStringLiteral("omadrive");
         m_credentials->loadPassword(normHost, QStringLiteral("did:") + user,
-                                    [this, normHost, user, pw, otpCode, verifyTls, effectivePin, devName](const QString &storedDid, const QString &) mutable {
+                                    [this, gen, normHost, user, pw, otpCode, verifyTls, effectivePin, devName](const QString &storedDid, const QString &) mutable {
+            if (gen != m_connectGeneration) {
+                pw.fill(QChar('\0'));
+                return;
+            }
             m_client->configure(normHost, user, pw, verifyTls, effectivePin, storedDid, devName);
-            m_client->connectServer(otpCode, [this, normHost, user, pw, verifyTls, effectivePin, storedDid](bool ok, bool otpReq, const QString &err) mutable {
+            m_client->connectServer(otpCode, [this, gen, normHost, user, pw, verifyTls, effectivePin, storedDid](bool ok, bool otpReq, const QString &err) mutable {
+                if (gen != m_connectGeneration) {
+                    pw.fill(QChar('\0'));
+                    return;
+                }
                 m_connecting = false;
                 m_otpRequired = otpReq;
                 if (!ok) {
@@ -278,41 +327,58 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
                     return;
                 }
 
+                reloadConfigFromDisk();
                 const QString prevHost = SynologyClient::normalizeHost(m_server.host);
                 const bool identityChanged = !m_server.host.isEmpty()
                     && (prevHost != normHost || m_server.username != user);
 
-                m_server.host = normHost;
-                m_server.username = user;
-                m_server.verifyTls = verifyTls;
-                m_server.pinnedCertSha256 = verifyTls ? QString() : (!effectivePin.isEmpty() ? effectivePin : m_client->pinnedCertSha256());
-                m_pendingCertSha256.clear();
-                m_pendingCertHost.clear();
-
                 QStringList rescuedPaths;
+                QStringList retireErrors;
                 if (identityChanged && !m_tasks.isEmpty()) {
                     // Changing NAS or DSM account must never apply old baselines to
                     // the new server: pause existing tasks and retire stale history
                     // while preserving any unuploaded FUSE cache files.
                     m_mount->unmountAll();
                     m_syncQueue.clear();
-                    for (SyncTask &t : m_tasks) {
-                        const SyncManifest oldManifest = m_store.loadManifest(t.id);
-                        const QString rescued = m_store.retireTaskCache(t.id, oldManifest);
-                        if (!rescued.isEmpty())
-                            rescuedPaths.append(rescued);
-                        m_store.removeManifest(t.id);
-                        t.paused = true;
-                        t.lastStatus = QStringLiteral("paused");
+                    for (const SyncTask &t : m_tasks) {
+                        QString rescued;
+                        QString retireErr;
+                        if (m_store.retireTaskState(t.id, &rescued, &retireErr)) {
+                            if (!rescued.isEmpty())
+                                rescuedPaths.append(rescued);
+                        } else if (!retireErr.isEmpty()) {
+                            retireErrors.append(retireErr);
+                        }
                     }
+                }
+
+                const QString finalPin = verifyTls ? QString()
+                    : (!effectivePin.isEmpty() ? effectivePin : m_client->pinnedCertSha256());
+                m_store.mutateConfig([&](ServerConfig *srv, QList<SyncTask> *tasks) {
+                    srv->host = normHost;
+                    srv->username = user;
+                    srv->verifyTls = verifyTls;
+                    srv->pinnedCertSha256 = finalPin;
+                    if (identityChanged) {
+                        for (SyncTask &t : *tasks) {
+                            t.paused = true;
+                            t.lastStatus = QStringLiteral("paused");
+                        }
+                    }
+                    return true;
+                });
+                reloadConfigFromDisk();
+                m_pendingCertSha256.clear();
+                m_pendingCertHost.clear();
+                if (identityChanged) {
                     m_engine->watchTasks(m_tasks);
                     rebuildTasksVariant();
                     rebuildSelectedFiles();
                 }
 
-                saveState();
-
-                m_credentials->savePassword(normHost, user, pw, [this](bool saved, const QString &saveErr) {
+                m_credentials->savePassword(normHost, user, pw, [this, gen](bool saved, const QString &saveErr) {
+                    if (gen != m_connectGeneration)
+                        return;
                     if (!saved && !saveErr.isEmpty())
                         setError(saveErr);
                 });
@@ -323,6 +389,8 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
                 pw.fill(QChar('\0'));
                 m_connectionError.clear();
                 emit connectionChanged();
+                if (!retireErrors.isEmpty())
+                    setError(retireErrors.first());
                 if (identityChanged) {
                     setNotice(!rescuedPaths.isEmpty()
                                   ? tr("Connected to %1. Existing sync folders were paused and unuploaded cache files were preserved in %2.")
@@ -344,7 +412,9 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
     }
 
     // Reuse stored password when editing TLS/OTP without retyping it.
-    m_credentials->loadPassword(normHost, user, [this, doLogin](const QString &stored, const QString &) {
+    m_credentials->loadPassword(normHost, user, [this, gen, doLogin](const QString &stored, const QString &) {
+        if (gen != m_connectGeneration)
+            return;
         if (stored.isEmpty()) {
             m_connecting = false;
             m_connectionError = tr("Enter your NAS password.");
@@ -357,6 +427,8 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
 }
 
 void Backend::disconnectNas() {
+    ++m_connectGeneration;
+    m_connecting = false;
     m_remoteCheckTimer.stop();
     m_syncQueue.clear();
     m_mount->unmountAll();
@@ -393,6 +465,7 @@ void Backend::addOrUpdateTask(const QString &id, const QString &name, const QStr
     if (ignores.isEmpty())
         ignores = SyncTask::defaultIgnorePatterns();
 
+    reloadConfigFromDisk();
     const int existing = id.isEmpty() ? -1 : findTaskIndex(id);
     if (existing >= 0 && m_engine->isSyncing()) {
         setError(tr("Wait for the current sync to finish before making this change."));
@@ -422,25 +495,38 @@ void Backend::addOrUpdateTask(const QString &id, const QString &name, const QStr
     if (endpointsChanged) {
         // Relinking a task to a different local/remote path must start with a
         // clean baseline so prior deletions/uploads cannot leak across folders.
-        // Preserve any unuploaded FUSE cache files rather than deleting them.
+        // Hold the task lock across BOTH cache retirement and manifest removal;
+        // abort if another process is syncing this task.
         m_mount->unmountTask(task.id);
         m_syncQueue.removeAll(task.id);
-        const SyncManifest oldManifest = m_store.loadManifest(task.id);
-        rescuedPath = m_store.retireTaskCache(task.id, oldManifest);
-        m_store.removeManifest(task.id);
+        QString retireErr;
+        if (!m_store.retireTaskState(task.id, &rescuedPath, &retireErr)) {
+            setError(retireErr);
+            reconcileMounts();
+            return;
+        }
         task.lastStatus = QStringLiteral("idle");
         task.lastError.clear();
     }
 
-    if (existing >= 0) {
-        m_tasks[existing] = task;
-        m_selectedTaskIndex = existing;
-    } else {
-        m_tasks.append(task);
-        m_selectedTaskIndex = static_cast<int>(m_tasks.size()) - 1;
+    QString saveErr;
+    const bool saved = m_store.mutateConfig([&](ServerConfig *, QList<SyncTask> *tasks) {
+        for (int i = 0; i < tasks->size(); ++i) {
+            if (tasks->at(i).id == task.id) {
+                (*tasks)[i] = task;
+                return true;
+            }
+        }
+        tasks->append(task);
+        return true;
+    }, &saveErr);
+    if (!saved) {
+        setError(saveErr);
+        return;
     }
 
-    saveState();
+    reloadConfigFromDisk();
+    m_selectedTaskIndex = findTaskIndex(task.id);
     rebuildTasksVariant();
     emit selectedTaskChanged();
     rebuildSelectedFiles();
@@ -457,6 +543,7 @@ void Backend::addOrUpdateTask(const QString &id, const QString &name, const QStr
 }
 
 void Backend::removeTask(const QString &id) {
+    reloadConfigFromDisk();
     const int idx = findTaskIndex(id);
     if (idx < 0)
         return;
@@ -468,17 +555,34 @@ void Backend::removeTask(const QString &id) {
     const QString name = m_tasks.at(idx).name;
     m_mount->unmountTask(id);
     m_syncQueue.removeAll(id);
-    const SyncManifest oldManifest = m_store.loadManifest(id);
-    const QString rescuedPath = m_store.retireTaskCache(id, oldManifest);
-    m_store.removeManifest(id);
-    m_tasks.removeAt(idx);
+    QString rescuedPath;
+    QString retireErr;
+    if (!m_store.retireTaskState(id, &rescuedPath, &retireErr)) {
+        setError(retireErr);
+        reconcileMounts();
+        return;
+    }
 
+    QString saveErr;
+    if (!m_store.mutateConfig([&](ServerConfig *, QList<SyncTask> *tasks) {
+        for (int i = 0; i < tasks->size(); ++i) {
+            if (tasks->at(i).id == id) {
+                tasks->removeAt(i);
+                return true;
+            }
+        }
+        return false;
+    }, &saveErr)) {
+        setError(saveErr);
+        return;
+    }
+
+    reloadConfigFromDisk();
     if (m_tasks.isEmpty())
         m_selectedTaskIndex = -1;
-    else
-        m_selectedTaskIndex = qMin(m_selectedTaskIndex, static_cast<int>(m_tasks.size()) - 1);
+    else if (m_selectedTaskIndex < 0 || m_selectedTaskIndex >= m_tasks.size())
+        m_selectedTaskIndex = static_cast<int>(m_tasks.size()) - 1;
 
-    saveState();
     rebuildTasksVariant();
     emit selectedTaskChanged();
     rebuildSelectedFiles();
@@ -491,6 +595,7 @@ void Backend::removeTask(const QString &id) {
 }
 
 void Backend::syncNow() {
+    reloadConfigFromDisk();
     if (!connected()) {
         setError(tr("Connect to your Synology NAS before syncing."));
         return;
@@ -506,6 +611,7 @@ void Backend::syncNow() {
 }
 
 void Backend::syncAll() {
+    reloadConfigFromDisk();
     if (!connected()) {
         setError(tr("Connect to your Synology NAS before syncing."));
         return;
@@ -518,6 +624,7 @@ void Backend::syncAll() {
 }
 
 void Backend::syncTaskById(const QString &id) {
+    reloadConfigFromDisk();
     const int idx = findTaskIndex(id);
     if (idx < 0)
         return;
@@ -534,9 +641,14 @@ void Backend::drainSyncQueue() {
     if (m_engine->isSyncing() || m_connecting || m_syncQueue.isEmpty())
         return;
 
+    reloadConfigFromDisk();
     const QString nextId = m_syncQueue.takeFirst();
     const int idx = findTaskIndex(nextId);
     if (idx < 0 || m_tasks.at(idx).paused) {
+        rebuildTasksVariant();
+        m_engine->watchTasks(m_tasks);
+        reconcileMounts();
+        updateRemoteTimer();
         drainSyncQueue();
         return;
     }
@@ -548,24 +660,20 @@ void Backend::drainSyncQueue() {
 
     const SyncTask taskCopy = m_tasks.at(idx);
     m_engine->syncTask(taskCopy, false, [this, nextId](bool ok, const SyncSummary &summary, const QString &err) {
-        const int i = findTaskIndex(nextId);
-        if (i >= 0) {
-            m_tasks[i].lastSyncAt = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
-            if (!ok) {
-                m_tasks[i].lastStatus = QStringLiteral("error");
-                m_tasks[i].lastError = err;
-            } else if (summary.conflicts > 0) {
-                m_tasks[i].lastStatus = QStringLiteral("conflict");
-                m_tasks[i].lastError.clear();
-            } else {
-                m_tasks[i].lastStatus = QStringLiteral("synced");
-                m_tasks[i].lastError.clear();
-            }
-            saveState();
-            rebuildTasksVariant();
-            emit selectedTaskChanged();
-            rebuildSelectedFiles();
-        }
+        const QString stamp = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+        const QString status = !ok ? QStringLiteral("error")
+                                   : (summary.conflicts > 0 ? QStringLiteral("conflict") : QStringLiteral("synced"));
+        const QString statusErr = !ok ? err : QString();
+        // Merge only status fields into the latest on-disk config under lock so
+        // a concurrent GUI/CLI pause or task removal is never clobbered.
+        m_store.updateTaskStatus(nextId, stamp, status, statusErr);
+        reloadConfigFromDisk();
+        rebuildTasksVariant();
+        emit selectedTaskChanged();
+        rebuildSelectedFiles();
+        m_engine->watchTasks(m_tasks);
+        reconcileMounts();
+        updateRemoteTimer();
         if (!ok && !err.isEmpty())
             setError(err);
         drainSyncQueue();
@@ -573,12 +681,22 @@ void Backend::drainSyncQueue() {
 }
 
 void Backend::togglePauseTask(const QString &id) {
-    const int idx = findTaskIndex(id);
-    if (idx < 0)
+    QString saveErr;
+    const bool ok = m_store.mutateConfig([&](ServerConfig *, QList<SyncTask> *tasks) {
+        for (SyncTask &t : *tasks) {
+            if (t.id == id) {
+                t.paused = !t.paused;
+                t.lastStatus = t.paused ? QStringLiteral("paused") : QStringLiteral("idle");
+                return true;
+            }
+        }
+        return false;
+    }, &saveErr);
+    if (!ok) {
+        setError(saveErr);
         return;
-    m_tasks[idx].paused = !m_tasks[idx].paused;
-    m_tasks[idx].lastStatus = m_tasks[idx].paused ? QStringLiteral("paused") : QStringLiteral("idle");
-    saveState();
+    }
+    reloadConfigFromDisk();
     rebuildTasksVariant();
     emit selectedTaskChanged();
     m_engine->watchTasks(m_tasks);
@@ -587,14 +705,23 @@ void Backend::togglePauseTask(const QString &id) {
 }
 
 void Backend::togglePauseAll() {
+    reloadConfigFromDisk();
     const bool pause = !allPaused();
-    for (SyncTask &task : m_tasks) {
-        task.paused = pause;
-        task.lastStatus = pause ? QStringLiteral("paused") : QStringLiteral("idle");
+    QString saveErr;
+    const bool ok = m_store.mutateConfig([&](ServerConfig *, QList<SyncTask> *tasks) {
+        for (SyncTask &task : *tasks) {
+            task.paused = pause;
+            task.lastStatus = pause ? QStringLiteral("paused") : QStringLiteral("idle");
+        }
+        return true;
+    }, &saveErr);
+    if (!ok) {
+        setError(saveErr);
+        return;
     }
     if (pause)
         m_syncQueue.clear();
-    saveState();
+    reloadConfigFromDisk();
     rebuildTasksVariant();
     emit selectedTaskChanged();
     m_engine->watchTasks(m_tasks);
@@ -603,6 +730,7 @@ void Backend::togglePauseAll() {
 }
 
 void Backend::openLocalFolder(const QString &id) {
+    reloadConfigFromDisk();
     const int idx = findTaskIndex(id);
     if (idx < 0)
         return;
@@ -611,7 +739,16 @@ void Backend::openLocalFolder(const QString &id) {
         setError(tr("Rejected unsafe path."));
         return;
     }
-    QDir().mkpath(path);
+    if (!QDir(path).exists()) {
+        if (!m_store.loadManifest(id).isEmpty()) {
+            setError(tr("Local sync folder is missing or unmounted. Restore it or edit this folder to relink it."));
+            return;
+        }
+        if (!QDir().mkpath(path)) {
+            setError(tr("Could not create local folder: %1").arg(path));
+            return;
+        }
+    }
     QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 
@@ -754,6 +891,27 @@ int Backend::findTaskIndex(const QString &id) const {
             return i;
     }
     return -1;
+}
+
+bool Backend::reloadConfigFromDisk() {
+    const QString selectedId = (m_selectedTaskIndex >= 0 && m_selectedTaskIndex < m_tasks.size())
+        ? m_tasks.at(m_selectedTaskIndex).id
+        : QString();
+    ServerConfig freshServer;
+    QList<SyncTask> freshTasks;
+    if (!m_store.loadConfig(&freshServer, &freshTasks))
+        return false;
+    m_server = freshServer;
+    m_tasks = freshTasks;
+    if (m_tasks.isEmpty()) {
+        m_selectedTaskIndex = -1;
+    } else if (!selectedId.isEmpty()) {
+        const int idx = findTaskIndex(selectedId);
+        m_selectedTaskIndex = idx >= 0 ? idx : qBound(0, m_selectedTaskIndex, static_cast<int>(m_tasks.size()) - 1);
+    } else if (m_selectedTaskIndex < 0 || m_selectedTaskIndex >= m_tasks.size()) {
+        m_selectedTaskIndex = 0;
+    }
+    return true;
 }
 
 void Backend::rebuildTasksVariant() {

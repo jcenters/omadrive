@@ -230,41 +230,6 @@ int runCli(int argc, char *argv[]) {
         return 0;
     }
 
-    if (cmd == QLatin1String("evict")) {
-        int totalOffloaded = 0;
-        for (const SyncTask &t : backend.taskList()) {
-            if (!taskFilter.isEmpty() && t.id != taskFilter && t.name.compare(taskFilter, Qt::CaseInsensitive) != 0)
-                continue;
-            totalOffloaded += backend.engine()->runAutoOffload(t);
-        }
-        if (json)
-            printJson({{QStringLiteral("ok"), true}, {QStringLiteral("offloaded"), totalOffloaded}});
-        else
-            QTextStream(stdout) << "Offloaded " << totalOffloaded << " unused files.\n";
-        return 0;
-    }
-
-    if (cmd == QLatin1String("offload")) {
-        if (positional.size() < 3) {
-            QTextStream(stderr) << "Usage: omadrive offload <task> <relative-path>\n";
-            return 1;
-        }
-        const SyncTask *task = findTask(backend.taskList(), positional.at(1));
-        if (!task) {
-            QTextStream(stderr) << "Unknown task: " << positional.at(1) << "\n";
-            return 1;
-        }
-        QString err;
-        const bool ok = backend.engine()->offloadFile(*task, positional.at(2), &err);
-        if (json)
-            printJson({{QStringLiteral("ok"), ok}, {QStringLiteral("error"), err}});
-        else if (!ok)
-            QTextStream(stderr) << err << "\n";
-        else
-            QTextStream(stdout) << "Offloaded " << positional.at(2) << "\n";
-        return ok ? 0 : 1;
-    }
-
     if (cmd == QLatin1String("service")) {
         const QString action = positional.size() >= 2 ? positional.at(1) : QStringLiteral("status");
         QEventLoop loop;
@@ -300,8 +265,10 @@ int runCli(int argc, char *argv[]) {
         return ok ? 0 : 1;
     }
 
-    // Commands below require connecting to the NAS.
+    // Commands below require connecting to the NAS (including offload/evict so
+    // the remote copy is verified live before unlinking any local file).
     if (cmd == QLatin1String("sync") || cmd == QLatin1String("hydrate")
+        || cmd == QLatin1String("offload") || cmd == QLatin1String("evict")
         || cmd == QLatin1String("pin") || cmd == QLatin1String("unpin")
         || cmd == QLatin1String("daemon")) {
         if (!backend.configured()) {
@@ -331,6 +298,41 @@ int runCli(int argc, char *argv[]) {
             else
                 QTextStream(stderr) << connectErr << "\n";
             return 1;
+        }
+
+        if (cmd == QLatin1String("evict")) {
+            int totalOffloaded = 0;
+            for (const SyncTask &t : backend.taskList()) {
+                if (!taskFilter.isEmpty() && t.id != taskFilter && t.name.compare(taskFilter, Qt::CaseInsensitive) != 0)
+                    continue;
+                totalOffloaded += backend.engine()->runAutoOffload(t);
+            }
+            if (json)
+                printJson({{QStringLiteral("ok"), true}, {QStringLiteral("offloaded"), totalOffloaded}});
+            else
+                QTextStream(stdout) << "Offloaded " << totalOffloaded << " unused files.\n";
+            return 0;
+        }
+
+        if (cmd == QLatin1String("offload")) {
+            if (positional.size() < 3) {
+                QTextStream(stderr) << "Usage: omadrive offload <task> <relative-path>\n";
+                return 1;
+            }
+            const SyncTask *task = findTask(backend.taskList(), positional.at(1));
+            if (!task) {
+                QTextStream(stderr) << "Unknown task: " << positional.at(1) << "\n";
+                return 1;
+            }
+            QString err;
+            const bool ok = backend.engine()->offloadFile(*task, positional.at(2), &err);
+            if (json)
+                printJson({{QStringLiteral("ok"), ok}, {QStringLiteral("error"), err}});
+            else if (!ok)
+                QTextStream(stderr) << err << "\n";
+            else
+                QTextStream(stdout) << "Offloaded " << positional.at(2) << "\n";
+            return ok ? 0 : 1;
         }
 
         if (cmd == QLatin1String("daemon")) {

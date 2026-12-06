@@ -32,6 +32,7 @@ struct SmartMount::Session {
 #ifdef OMADRIVE_HAS_FUSE3
     std::mutex mutex;
     SyncManifest manifest;
+    QHash<QString, int> activeWriters;
     struct fuse *fuseHandle = nullptr;
     std::thread worker;
     std::atomic<bool> stopping{false};
@@ -40,6 +41,24 @@ struct SmartMount::Session {
 
 #ifdef OMADRIVE_HAS_FUSE3
 namespace {
+
+struct OpenHandle {
+    int fd = -1;
+    bool writable = false;
+    QString rel;
+};
+
+OpenHandle *openHandle(struct fuse_file_info *fi) {
+    return fi && fi->fh ? reinterpret_cast<OpenHandle *>(static_cast<uintptr_t>(fi->fh)) : nullptr;
+}
+
+bool isWritableOpenFlags(int flags) {
+    const unsigned int writeMask = static_cast<unsigned int>(O_WRONLY)
+        | static_cast<unsigned int>(O_RDWR)
+        | static_cast<unsigned int>(O_CREAT)
+        | static_cast<unsigned int>(O_TRUNC);
+    return (static_cast<unsigned int>(flags) & writeMask) != 0u;
+}
 
 SmartMount::Session *sessionFromContext() {
     auto *ctx = fuse_get_context();
@@ -227,11 +246,28 @@ int omadrive_open(const char *path, struct fuse_file_info *fi) {
             return -EIO;
     }
 
+    const bool writable = isWritableOpenFlags(fi->flags);
+    if (writable) {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->activeWriters[rel] = s->activeWriters.value(rel, 0) + 1;
+    }
+
     const int openFlags = static_cast<int>(static_cast<unsigned int>(fi->flags) | static_cast<unsigned int>(O_NOFOLLOW));
     const int fd = ::open(local.constData(), openFlags);
-    if (fd < 0)
-        return -errno;
-    fi->fh = static_cast<uint64_t>(fd);
+    if (fd < 0) {
+        const int err = errno;
+        if (writable) {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            const int next = s->activeWriters.value(rel, 0) - 1;
+            if (next <= 0)
+                s->activeWriters.remove(rel);
+            else
+                s->activeWriters[rel] = next;
+        }
+        return -err;
+    }
+    auto *handle = new OpenHandle{fd, writable, rel};
+    fi->fh = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
 
     const SyncTask taskCopy = s->task;
     QPointer<SyncEngine> enginePtr(s->engine);
@@ -254,37 +290,72 @@ int omadrive_create(const char *path, mode_t mode, struct fuse_file_info *fi) {
     const QString localStr = QString::fromUtf8(local);
     SyncStore::ensurePrivateDir(QFileInfo(localStr).absolutePath());
 
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->activeWriters[rel] = s->activeWriters.value(rel, 0) + 1;
+    }
+
     const int createFlags = static_cast<int>(static_cast<unsigned int>(fi->flags)
                                              | static_cast<unsigned int>(O_CREAT)
                                              | static_cast<unsigned int>(O_NOFOLLOW));
     const int fd = ::open(local.constData(), createFlags, mode & 0600u);
-    if (fd < 0)
-        return -errno;
-    fi->fh = static_cast<uint64_t>(fd);
+    if (fd < 0) {
+        const int err = errno;
+        std::lock_guard<std::mutex> lock(s->mutex);
+        const int next = s->activeWriters.value(rel, 0) - 1;
+        if (next <= 0)
+            s->activeWriters.remove(rel);
+        else
+            s->activeWriters[rel] = next;
+        return -err;
+    }
+    if (s->store)
+        s->store->clearPendingDelete(s->task.id, rel);
+    auto *handle = new OpenHandle{fd, true, rel};
+    fi->fh = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
     return 0;
 }
 
 int omadrive_read(const char *, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
-    const ssize_t res = ::pread(static_cast<int>(fi->fh), buf, size, offset);
+    auto *h = openHandle(fi);
+    if (!h || h->fd < 0)
+        return -EBADF;
+    const ssize_t res = ::pread(h->fd, buf, size, offset);
     return res < 0 ? -errno : static_cast<int>(res);
 }
 
 int omadrive_write(const char *, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
-    const ssize_t res = ::pwrite(static_cast<int>(fi->fh), buf, size, offset);
+    auto *h = openHandle(fi);
+    if (!h || h->fd < 0)
+        return -EBADF;
+    const ssize_t res = ::pwrite(h->fd, buf, size, offset);
     return res < 0 ? -errno : static_cast<int>(res);
 }
 
 int omadrive_release(const char *path, struct fuse_file_info *fi) {
     auto *s = sessionFromContext();
-    const int fd = static_cast<int>(fi->fh);
-    if (fd >= 0)
-        ::close(fd);
-    const unsigned int writeMask = static_cast<unsigned int>(O_WRONLY)
-        | static_cast<unsigned int>(O_RDWR)
-        | static_cast<unsigned int>(O_CREAT)
-        | static_cast<unsigned int>(O_TRUNC);
-    if (s && (static_cast<unsigned int>(fi->flags) & writeMask) != 0u)
-        notifyLocalWrite(s, relFromFusePath(path));
+    auto *h = openHandle(fi);
+    bool writable = false;
+    QString notifyRel = relFromFusePath(path);
+    if (h) {
+        if (h->fd >= 0)
+            ::close(h->fd);
+        writable = h->writable;
+        if (!h->rel.isEmpty())
+            notifyRel = h->rel;
+        if (s && h->writable) {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            const int next = s->activeWriters.value(h->rel, 0) - 1;
+            if (next <= 0)
+                s->activeWriters.remove(h->rel);
+            else
+                s->activeWriters[h->rel] = next;
+        }
+        delete h;
+        fi->fh = 0;
+    }
+    if (s && writable)
+        notifyLocalWrite(s, notifyRel);
     return 0;
 }
 
@@ -292,8 +363,8 @@ int omadrive_truncate(const char *path, off_t size, struct fuse_file_info *fi) {
     auto *s = sessionFromContext();
     if (!s)
         return -EIO;
-    if (fi && fi->fh)
-        return ::ftruncate(static_cast<int>(fi->fh), size) < 0 ? -errno : 0;
+    if (auto *h = openHandle(fi); h && h->fd >= 0)
+        return ::ftruncate(h->fd, size) < 0 ? -errno : 0;
     const QString rel = relFromFusePath(path);
     const QByteArray local = cachePathFor(s, rel);
     if (local.isEmpty())
@@ -330,6 +401,8 @@ int omadrive_mkdir(const char *path, mode_t mode) {
     const int res = ::mkdir(local.constData(), mode & 0700u);
     if (res < 0)
         return -errno;
+    if (s->store)
+        s->store->clearPendingDelete(s->task.id, rel);
     notifyLocalWrite(s, rel);
     return 0;
 }
@@ -349,6 +422,12 @@ int omadrive_unlink(const char *path) {
         if (s->manifest.contains(rel) && !s->manifest.value(rel).isDir)
             return -EOPNOTSUPP;
         return -ENOENT;
+    }
+    if (s->store)
+        s->store->recordPendingDelete(s->task.id, rel);
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->manifest.remove(rel);
     }
     notifyLocalWrite(s, rel);
     return 0;
@@ -374,6 +453,12 @@ int omadrive_rmdir(const char *path) {
         if (s->manifest.contains(rel) && s->manifest.value(rel).isDir)
             return -EOPNOTSUPP;
         return -ENOENT;
+    }
+    if (s->store)
+        s->store->recordPendingDelete(s->task.id, rel);
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->manifest.remove(rel);
     }
     notifyLocalWrite(s, rel);
     return 0;
@@ -422,6 +507,14 @@ int omadrive_rename(const char *from, const char *to, unsigned int flags) {
     SyncStore::ensurePrivateDir(QFileInfo(QString::fromUtf8(dst)).absolutePath());
     if (::rename(src.constData(), dst.constData()) < 0)
         return -errno;
+    if (s->store) {
+        s->store->recordPendingDelete(s->task.id, relFrom);
+        s->store->clearPendingDelete(s->task.id, relTo);
+    }
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->manifest.remove(relFrom);
+    }
     notifyLocalWrite(s, relTo);
     return 0;
 }
@@ -489,6 +582,20 @@ bool SmartMount::isMounted(const QString &taskId) const {
     return m_sessions.contains(taskId);
 }
 
+bool SmartMount::hasActiveWriter(const QString &taskId, const QString &relativePath) const {
+#ifdef OMADRIVE_HAS_FUSE3
+    auto session = m_sessions.value(taskId);
+    if (!session)
+        return false;
+    std::lock_guard<std::mutex> lock(session->mutex);
+    return session->activeWriters.value(relativePath, 0) > 0;
+#else
+    Q_UNUSED(taskId);
+    Q_UNUSED(relativePath);
+    return false;
+#endif
+}
+
 bool SmartMount::mountTask(const SyncTask &task, QString *error) {
 #ifdef OMADRIVE_HAS_FUSE3
     if (!isAvailable()) {
@@ -520,6 +627,8 @@ bool SmartMount::mountTask(const SyncTask &task, QString *error) {
     session->store = m_store;
     session->engine = m_engine;
     session->manifest = m_store->loadManifest(task.id);
+    for (const QString &deletedRel : m_store->loadPendingDeletes(task.id))
+        session->manifest.remove(deletedRel);
 
     QByteArray prog = "omadrive";
     QByteArray optFlag = "-o";
@@ -597,8 +706,13 @@ void SmartMount::updateManifest(const QString &taskId, const SyncManifest &manif
     auto session = m_sessions.value(taskId);
     if (!session)
         return;
+    SyncManifest filtered = manifest;
+    if (m_store) {
+        for (const QString &deletedRel : m_store->loadPendingDeletes(taskId))
+            filtered.remove(deletedRel);
+    }
     std::lock_guard<std::mutex> lock(session->mutex);
-    session->manifest = manifest;
+    session->manifest = std::move(filtered);
 #else
     Q_UNUSED(taskId);
     Q_UNUSED(manifest);

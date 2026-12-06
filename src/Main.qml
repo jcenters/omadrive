@@ -1149,7 +1149,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 placeholderText: backend.configured ? qsTr("Password (leave blank to reuse saved)") : qsTr("DSM password")
                 echoMode: TextInput.Password
-                onAccepted: backend.connectNas(hostField.text, userField.text, passField.text, otpField.text, tlsCheck.checked)
+                onAccepted: if (!backend.connecting) backend.connectNas(hostField.text, userField.text, passField.text, otpField.text, tlsCheck.checked)
             }
 
             TextField {
@@ -1157,7 +1157,7 @@ ApplicationWindow {
                 objectName: "otpField"
                 Layout.fillWidth: true
                 placeholderText: qsTr("2FA / OTP code (optional)")
-                onAccepted: backend.connectNas(hostField.text, userField.text, passField.text, otpField.text, tlsCheck.checked)
+                onAccepted: if (!backend.connecting) backend.connectNas(hostField.text, userField.text, passField.text, otpField.text, tlsCheck.checked)
             }
 
             CheckBox {

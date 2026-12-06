@@ -42,6 +42,9 @@ struct SyncAction {
     qint64 remoteSyncId = 0;
     QString remoteVersionId = {};
     QString remoteHash = {};
+    bool expectedRemoteExists = false;
+    qint64 expectedRemoteSize = 0;
+    qint64 expectedRemoteMtime = 0;
 
     static QString kindToString(Kind k);
 };
@@ -66,13 +69,17 @@ public:
 
     // Pure planners for deterministic unit testing and dry runs.
     static QList<SyncAction> plan(const SyncTask &task, const SyncManifest &baseline,
-                                  const SyncManifest &local, const SyncManifest &remote);
+                                  const SyncManifest &local, const SyncManifest &remote,
+                                  const QSet<QString> &explicitDeletes = {});
     static QStringList planOffloads(const SyncTask &task, const SyncManifest &manifest,
                                     const SyncManifest &local, qint64 nowEpochSecs,
                                     const QString &rootPath = {});
-    static QString conflictCopyName(const QString &relativePath, const QDateTime &when);
+    static QString conflictCopyName(const QString &relativePath, const QDateTime &when, int attempt = 0);
     static bool checkMassDeleteBreaker(const SyncManifest &baseline, const QList<SyncAction> &actions,
                                        int maxDeletes, int *plannedDeletesOut = nullptr, int *trackedFilesOut = nullptr);
+
+    using ActiveWriterChecker = std::function<bool(const QString &taskId, const QString &relativePath)>;
+    void setActiveWriterChecker(ActiveWriterChecker checker) { m_activeWriterChecker = std::move(checker); }
 
     bool isSyncing() const { return m_syncing; }
     QString currentTaskId() const { return m_currentTaskId; }
@@ -133,4 +140,5 @@ private:
     QSet<QString> m_pendingChangedTasks;
     QTimer m_watchDebounce;
     bool m_suppressWatch = false;
+    ActiveWriterChecker m_activeWriterChecker;
 };

@@ -3,10 +3,12 @@
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QSet>
 #include <algorithm>
+#include <cerrno>
 
 namespace {
 
@@ -40,6 +42,63 @@ bool remoteMatchesBase(const SyncEntry &remote, const SyncEntry &base) {
     if (remote.remoteSyncId > 0 && base.remoteSyncId > 0)
         return remote.size == base.size && remote.remoteSyncId == base.remoteSyncId;
     return remote.size == base.size && !mtimeDiffers(remote.remoteMtime, base.remoteMtime);
+}
+
+bool remoteItemMatchesPrecondition(const RemoteItem &cur, const SyncAction &act) {
+    if (cur.isDir != act.isDir)
+        return false;
+    if (cur.isDir)
+        return true;
+    if (!act.remoteFileId.isEmpty() && !cur.fileId.isEmpty() && cur.fileId != act.remoteFileId)
+        return false;
+    if (!act.remoteHash.isEmpty() && !cur.remoteHash.isEmpty())
+        return cur.size == act.expectedRemoteSize && cur.remoteHash == act.remoteHash;
+    if (!act.remoteVersionId.isEmpty() && !cur.versionId.isEmpty())
+        return cur.size == act.expectedRemoteSize && cur.versionId == act.remoteVersionId;
+    if (act.remoteSyncId > 0 && cur.syncId > 0)
+        return cur.size == act.expectedRemoteSize && cur.syncId == act.remoteSyncId;
+    return cur.size == act.expectedRemoteSize && !mtimeDiffers(cur.mtime, act.expectedRemoteMtime);
+}
+
+bool remoteItemMatchesEntry(const RemoteItem &cur, const SyncEntry &entry) {
+    if (cur.isDir != entry.isDir)
+        return false;
+    if (cur.isDir)
+        return true;
+    if (!entry.remoteFileId.isEmpty() && !cur.fileId.isEmpty() && cur.fileId != entry.remoteFileId)
+        return false;
+    if (!entry.remoteHash.isEmpty() && !cur.remoteHash.isEmpty())
+        return cur.size == entry.size && cur.remoteHash == entry.remoteHash;
+    if (!entry.remoteVersionId.isEmpty() && !cur.versionId.isEmpty())
+        return cur.size == entry.size && cur.versionId == entry.remoteVersionId;
+    if (entry.remoteSyncId > 0 && cur.syncId > 0)
+        return cur.size == entry.size && cur.syncId == entry.remoteSyncId;
+    return cur.size == entry.size && !mtimeDiffers(cur.mtime, entry.remoteMtime);
+}
+
+bool saveConflictCopyNoReplace(const QString &rootPath, const QString &relativePath,
+                               QString *conflictRelOut, QString *errorOut) {
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    QString lastErr;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const QString cand = SyncStore::conflictCopyPath(relativePath, nowUtc, attempt);
+        if (SyncStore::resolveContainedPath(rootPath, cand).isEmpty()) {
+            lastErr = QStringLiteral("Rejected unsafe path.");
+            break;
+        }
+        int errNo = 0;
+        if (SyncStore::copyContainedFileAtomically(rootPath, relativePath, cand, &lastErr,
+                                                   /*noOverwrite=*/true, &errNo)) {
+            if (conflictRelOut)
+                *conflictRelOut = cand;
+            return true;
+        }
+        if (errNo != EEXIST)
+            break;
+    }
+    if (errorOut)
+        *errorOut = lastErr.isEmpty() ? QStringLiteral("Could not create conflict copy.") : lastErr;
+    return false;
 }
 
 bool isDirectionAllowed(SyncDirection dir, SyncAction::Kind kind) {
@@ -194,19 +253,13 @@ bool SyncEngine::checkMassDeleteBreaker(const SyncManifest &baseline, const QLis
     return trackedFiles >= 4 && (plannedDeletes * 4 > trackedFiles);
 }
 
-QString SyncEngine::conflictCopyName(const QString &relativePath, const QDateTime &when) {
-    const QString stamp = when.toUTC().toString(QStringLiteral("yyyy-MM-dd HHmmss"));
-    const int slash = relativePath.lastIndexOf(QLatin1Char('/'));
-    const QString dir = slash >= 0 ? relativePath.left(slash + 1) : QString();
-    const QString file = slash >= 0 ? relativePath.mid(slash + 1) : relativePath;
-    const int dot = file.lastIndexOf(QLatin1Char('.'));
-    if (dot > 0)
-        return dir + file.left(dot) + QStringLiteral(" (conflict %1)").arg(stamp) + file.mid(dot);
-    return dir + file + QStringLiteral(" (conflict %1)").arg(stamp);
+QString SyncEngine::conflictCopyName(const QString &relativePath, const QDateTime &when, int attempt) {
+    return SyncStore::conflictCopyPath(relativePath, when, attempt);
 }
 
 QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &baseline,
-                                   const SyncManifest &local, const SyncManifest &remote) {
+                                   const SyncManifest &local, const SyncManifest &remote,
+                                   const QSet<QString> &explicitDeletes) {
     QSet<QString> allPaths;
     for (auto it = baseline.begin(); it != baseline.end(); ++it)
         allPaths.insert(it.key());
@@ -222,6 +275,7 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
     QList<SyncAction> fileOps;
     QList<SyncAction> deletes;
 
+    const bool isFuseCache = task.smartSync && task.mountOnDemand;
     const SyncEntry *currentRemote = nullptr;
     auto push = [&](QList<SyncAction> &bucket, SyncAction act) {
         if (currentRemote) {
@@ -229,6 +283,9 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
             act.remoteSyncId = currentRemote->remoteSyncId;
             act.remoteVersionId = currentRemote->remoteVersionId;
             act.remoteHash = currentRemote->remoteHash;
+            act.expectedRemoteExists = true;
+            act.expectedRemoteSize = currentRemote->size;
+            act.expectedRemoteMtime = currentRemote->remoteMtime;
         }
         if (isDirectionAllowed(task.direction, act.kind))
             bucket.append(std::move(act));
@@ -254,11 +311,22 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
             continue;
 
         const bool isDir = (inLocal && loc.isDir) || (inRemote && rem.isDir) || (inBase && base.isDir);
+        const bool explicitlyDeleted = explicitDeletes.contains(rel);
 
         // Smart Sync invariant: an Online placeholder is intentionally absent
-        // from local disk, so never treat its absence locally as a deletion.
+        // from local disk, so never treat its absence locally as a deletion
+        // unless the user explicitly unlinked it through the FUSE mount.
         if (inBase && base.state == HydrationState::Online) {
             if (!inLocal && inRemote) {
+                if (isFuseCache && explicitlyDeleted) {
+                    const bool remoteChanged = !remoteMatchesBase(rem, base);
+                    if (task.direction != SyncDirection::DownloadOnly && !remoteChanged) {
+                        push(deletes, {SyncAction::Kind::DeleteRemote, rel, isDir, rem.size, 0, rem.remoteMtime, HydrationState::Hydrated});
+                    } else if (remoteChanged) {
+                        push(fileOps, {SyncAction::Kind::UpdateOnlineMeta, rel, isDir, rem.size, 0, rem.remoteMtime, HydrationState::Online});
+                    }
+                    continue;
+                }
                 if (!remoteMatchesBase(rem, base))
                     push(fileOps, {SyncAction::Kind::UpdateOnlineMeta, rel, isDir, rem.size, 0, rem.remoteMtime, HydrationState::Online});
                 continue;
@@ -288,8 +356,6 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
                 push(fileOps, {SyncAction::Kind::UploadFile, rel, false, loc.size, loc.localMtime, 0, HydrationState::Hydrated});
             } else if (remoteMatchesBase(rem, base)) {
                 push(fileOps, {SyncAction::Kind::UploadFile, rel, false, loc.size, loc.localMtime, 0, HydrationState::Hydrated});
-            } else if (loc.size == rem.size && !mtimeDiffers(loc.localMtime, rem.remoteMtime)) {
-                push(fileOps, {SyncAction::Kind::AdoptExisting, rel, false, loc.size, loc.localMtime, rem.remoteMtime, HydrationState::Hydrated});
             } else if (task.conflictPolicy == ConflictPolicy::PreferRemote) {
                 push(fileOps, {SyncAction::Kind::DownloadFile, rel, false, rem.size, 0, rem.remoteMtime, HydrationState::Hydrated});
             } else if (task.conflictPolicy == ConflictPolicy::PreferLocal) {
@@ -314,7 +380,13 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
                 }
             } else {
                 if (!inLocal && inRemote && task.direction != SyncDirection::DownloadOnly) {
-                    push(deletes, {SyncAction::Kind::DeleteRemote, rel, true, 0, 0, rem.remoteMtime, HydrationState::Hydrated});
+                    if (isFuseCache && !explicitlyDeleted) {
+                        // Cache disappearance for a FUSE-mounted task must never
+                        // delete the NAS directory; treat as Online again.
+                        push(fileOps, {SyncAction::Kind::UpdateOnlineMeta, rel, true, 0, 0, rem.remoteMtime, HydrationState::Online});
+                    } else {
+                        push(deletes, {SyncAction::Kind::DeleteRemote, rel, true, 0, 0, rem.remoteMtime, HydrationState::Hydrated});
+                    }
                 } else if (inLocal && !inRemote && task.direction != SyncDirection::UploadOnly) {
                     push(deletes, {SyncAction::Kind::DeleteLocal, rel, true, 0, loc.localMtime, 0, HydrationState::Hydrated});
                 } else if (!inLocal && !inRemote) {
@@ -337,9 +409,9 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
                         push(fileOps, {SyncAction::Kind::DownloadFile, rel, false, rem.size, 0, rem.remoteMtime, HydrationState::Hydrated});
                 }
             } else if (inLocal && inRemote) {
-                if (loc.size == rem.size && !mtimeDiffers(loc.localMtime, rem.remoteMtime)) {
-                    push(fileOps, {SyncAction::Kind::AdoptExisting, rel, false, loc.size, loc.localMtime, rem.remoteMtime, HydrationState::Hydrated});
-                } else if (task.direction == SyncDirection::UploadOnly) {
+                // Never adopt regular files without verified content equality:
+                // equal size + matching timestamp does not prove identical bytes.
+                if (task.direction == SyncDirection::UploadOnly) {
                     push(fileOps, {SyncAction::Kind::UploadFile, rel, false, loc.size, loc.localMtime, 0, HydrationState::Hydrated});
                 } else if (task.direction == SyncDirection::DownloadOnly) {
                     push(fileOps, {task.conflictPolicy == ConflictPolicy::KeepBoth
@@ -371,9 +443,8 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
                 if (task.direction != SyncDirection::UploadOnly)
                     push(fileOps, {SyncAction::Kind::DownloadFile, rel, false, rem.size, 0, rem.remoteMtime, keepState});
             } else {
-                if (loc.size == rem.size && !mtimeDiffers(loc.localMtime, rem.remoteMtime)) {
-                    push(fileOps, {SyncAction::Kind::AdoptExisting, rel, false, loc.size, loc.localMtime, rem.remoteMtime, keepState});
-                } else if (task.direction == SyncDirection::UploadOnly) {
+                // Both sides changed: never silently adopt solely on size/mtime.
+                if (task.direction == SyncDirection::UploadOnly) {
                     push(fileOps, {SyncAction::Kind::UploadFile, rel, false, loc.size, loc.localMtime, 0, keepState});
                 } else if (task.direction == SyncDirection::DownloadOnly) {
                     push(fileOps, {task.conflictPolicy == ConflictPolicy::KeepBoth
@@ -390,7 +461,11 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
             }
         } else if (!inLocal && inRemote) {
             const bool remoteChanged = !remoteMatchesBase(rem, base);
-            if (task.direction == SyncDirection::DownloadOnly) {
+            if (isFuseCache && !explicitlyDeleted) {
+                // Cache disappearance without an explicit FUSE unlink must never
+                // propagate a NAS deletion: mark Online so it hydrates again.
+                push(fileOps, {SyncAction::Kind::UpdateOnlineMeta, rel, false, rem.size, 0, rem.remoteMtime, HydrationState::Online});
+            } else if (task.direction == SyncDirection::DownloadOnly) {
                 push(fileOps, {SyncAction::Kind::DownloadFile, rel, false, rem.size, 0, rem.remoteMtime, keepState});
             } else if (task.direction == SyncDirection::UploadOnly) {
                 if (!remoteChanged)
@@ -591,15 +666,20 @@ void SyncEngine::syncTask(const SyncTask &task, bool dryRun,
     ManifestBinding existingBinding;
     const SyncManifest baseline = m_store->loadManifest(task.id, &existingBinding);
 
-    // For established tasks, a missing local root (or an unmounted volume that
-    // left an empty mountpoint on a different st_dev) must NOT proceed.
+    // For established non-FUSE tasks, a missing local root (or an unmounted
+    // volume that left an empty mountpoint on a different st_dev) must NOT
+    // proceed. For FUSE on-demand tasks, the storageRoot is a private cache:
+    // if cleared, recreate it safely because missing cache files without
+    // explicit FUSE tombstones trigger re-hydration rather than NAS deletes.
+    const bool isFuseCache = task.smartSync && task.mountOnDemand;
     if (!QDir(rootPath).exists()) {
-        if (!baseline.isEmpty()) {
+        if (!baseline.isEmpty() && !isFuseCache) {
             if (callback)
                 callback(false, {}, tr("Local sync folder is missing or unmounted; aborting sync to prevent deletions."));
             return;
         }
-        if (!QDir().mkpath(rootPath)) {
+        const bool created = isFuseCache ? SyncStore::ensurePrivateDir(rootPath) : QDir().mkpath(rootPath);
+        if (!created) {
             if (callback)
                 callback(false, {}, tr("Could not create local folder: %1").arg(rootPath));
             return;
@@ -705,7 +785,16 @@ void SyncEngine::syncTask(const SyncTask &task, bool dryRun,
             }
         }
 
-        const QList<SyncAction> actions = plan(task, updatedManifest, localWithDigests, remote);
+        const QSet<QString> explicitDeletes = (task.smartSync && task.mountOnDemand)
+            ? m_store->loadPendingDeletes(task.id)
+            : QSet<QString>{};
+        if (!dryRun && !explicitDeletes.isEmpty()) {
+            for (const QString &rel : explicitDeletes) {
+                if (localWithDigests.contains(rel))
+                    m_store->clearPendingDelete(task.id, rel);
+            }
+        }
+        const QList<SyncAction> actions = plan(task, updatedManifest, localWithDigests, remote, explicitDeletes);
 
         if (dryRun) {
             SyncSummary summary;
@@ -825,8 +914,8 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
         case SyncAction::Kind::UpdateOnlineMeta: {
             SyncEntry entry;
             entry.relativePath = act.relativePath;
-            entry.isDir = (act.kind == SyncAction::Kind::TrackOnlineDir);
-            entry.size = act.size;
+            entry.isDir = act.isDir || (act.kind == SyncAction::Kind::TrackOnlineDir);
+            entry.size = entry.isDir ? 0 : act.size;
             entry.remoteMtime = act.remoteMtime;
             entry.state = HydrationState::Online;
             entry.remoteFileId = act.remoteFileId;
@@ -866,6 +955,7 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
 
         case SyncAction::Kind::ForgetBaseline: {
             manifest.remove(act.relativePath);
+            m_store->clearPendingDelete(task.id, act.relativePath);
             ++index;
             continue;
         }
@@ -945,55 +1035,73 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
         }
 
         case SyncAction::Kind::UploadFile: {
-            m_client->uploadFile(rootPath, act.relativePath, remotePath, act.localMtime,
-                                 [this, task, act, rootPath, nowSecs, manifest, summary, resumeAsync](const UploadResult &res) mutable {
-                if (res.ok) {
-                    SyncEntry entry = manifest.value(act.relativePath);
-                    entry.relativePath = act.relativePath;
-                    entry.isDir = false;
-                    entry.size = res.size;
-                    entry.localMtime = act.localMtime;
-                    entry.remoteMtime = res.remoteMtimeSecs;
-                    entry.contentSha256 = res.sha256;
-                    entry.state = act.targetState;
-                    entry.lastAccessedAt = nowSecs;
-                    entry.remoteFileId = res.remoteFileId;
-                    entry.remoteSyncId = res.remoteSyncId;
-                    entry.remoteVersionId = res.remoteVersionId;
-                    entry.remoteHash = res.remoteHash;
-                    SyncStore::statContainedFile(rootPath, act.relativePath, &entry.localMtime,
-                                                 &entry.localInode, &entry.localCtimeNs);
-                    manifest.insert(act.relativePath, entry);
-                    ++summary.uploaded;
-                    logEvent(task, QStringLiteral("upload"), act.relativePath, entry.size);
-                } else {
+            // Verify the remote target has not changed since the listing scan
+            // before uploading, so collaborator edits are never overwritten.
+            m_client->statRemoteItem(remotePath,
+                                     [this, task, act, rootPath, remotePath, nowSecs, manifest, summary, resumeAsync](
+                                         bool statOk, bool exists, const RemoteItem &cur, const QString &statErr) mutable {
+                if (!statOk) {
                     ++summary.errors;
-                    logEvent(task, QStringLiteral("error"), act.relativePath, act.size, res.error, true);
+                    logEvent(task, QStringLiteral("error"), act.relativePath, act.size, statErr, true);
+                    resumeAsync(std::move(manifest), summary);
+                    return;
                 }
-                resumeAsync(std::move(manifest), summary);
+                const bool preconditionFailed = (!act.expectedRemoteExists && exists)
+                    || (act.expectedRemoteExists && (!exists || !remoteItemMatchesPrecondition(cur, act)));
+                if (preconditionFailed) {
+                    ++summary.conflicts;
+                    logEvent(task, QStringLiteral("conflict"), act.relativePath, act.size,
+                             tr("Remote file changed after scan; skipping upload to preserve NAS copy."));
+                    resumeAsync(std::move(manifest), summary);
+                    return;
+                }
+
+                m_client->uploadFile(rootPath, act.relativePath, remotePath, act.localMtime,
+                                     [this, task, act, rootPath, nowSecs, manifest, summary, resumeAsync](const UploadResult &res) mutable {
+                    if (res.ok) {
+                        SyncEntry entry = manifest.value(act.relativePath);
+                        entry.relativePath = act.relativePath;
+                        entry.isDir = false;
+                        entry.size = res.size;
+                        entry.localMtime = act.localMtime;
+                        entry.remoteMtime = res.remoteMtimeSecs;
+                        entry.contentSha256 = res.sha256;
+                        entry.state = act.targetState;
+                        entry.lastAccessedAt = nowSecs;
+                        entry.remoteFileId = res.remoteFileId;
+                        entry.remoteSyncId = res.remoteSyncId;
+                        entry.remoteVersionId = res.remoteVersionId;
+                        entry.remoteHash = res.remoteHash;
+                        SyncStore::statContainedFile(rootPath, act.relativePath, &entry.localMtime,
+                                                     &entry.localInode, &entry.localCtimeNs);
+                        manifest.insert(act.relativePath, entry);
+                        ++summary.uploaded;
+                        logEvent(task, QStringLiteral("upload"), act.relativePath, entry.size);
+                    } else {
+                        ++summary.errors;
+                        logEvent(task, QStringLiteral("error"), act.relativePath, act.size, res.error, true);
+                    }
+                    resumeAsync(std::move(manifest), summary);
+                });
             });
             return;
         }
 
         case SyncAction::Kind::DownloadFile: {
+            const bool existedBefore = QFileInfo::exists(localPath);
             // If a tracked local file was modified (even same-size within 2s or
             // mid-sync) before overwriting it, preserve a conflict copy first!
             QString preservedConflict;
-            if ((task.direction != SyncDirection::DownloadOnly || task.conflictPolicy == ConflictPolicy::KeepBoth)
+            if (existedBefore
+                && (task.direction != SyncDirection::DownloadOnly || task.conflictPolicy == ConflictPolicy::KeepBoth)
                 && manifest.contains(act.relativePath)
-                && manifest.value(act.relativePath).state != HydrationState::Online
-                && QFileInfo::exists(localPath)) {
+                && manifest.value(act.relativePath).state != HydrationState::Online) {
                 if (!localContentUnchangedSinceBase(rootPath, act.relativePath, manifest.value(act.relativePath))) {
                     QString conflictRel;
                     QString copyErr;
-                    bool copied = false;
-                    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
-                    for (int attempt = 0; attempt < 16 && !copied; ++attempt) {
-                        conflictRel = conflictCopyName(act.relativePath, nowUtc.addSecs(attempt));
-                        m_suppressWatch = true;
-                        copied = SyncStore::copyContainedFileAtomically(rootPath, act.relativePath, conflictRel, &copyErr);
-                        m_suppressWatch = false;
-                    }
+                    m_suppressWatch = true;
+                    const bool copied = saveConflictCopyNoReplace(rootPath, act.relativePath, &conflictRel, &copyErr);
+                    m_suppressWatch = false;
                     if (!copied) {
                         ++summary.errors;
                         logEvent(task, QStringLiteral("error"), act.relativePath, act.size, copyErr, true);
@@ -1004,8 +1112,20 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
                 }
             }
 
+            // Use a no-replace commit when the destination is absent at start so
+            // a file created concurrently during transfer is never clobbered.
+            // When the destination already exists, pass its pre-download inode/
+            // ctime/size so a concurrent editor save is preserved atomically.
+            const bool noOverwrite = !existedBefore;
+            DownloadPrecondition precond;
+            if (existedBefore && SyncStore::statContainedFile(rootPath, act.relativePath, nullptr,
+                                                              &precond.expectedInode, &precond.expectedCtimeNs,
+                                                              &precond.expectedSize)) {
+                precond.checkExisting = true;
+            }
+
             m_suppressWatch = true;
-            m_client->downloadFile(remotePath, rootPath, act.relativePath, act.remoteMtime, false,
+            m_client->downloadFile(remotePath, rootPath, act.relativePath, act.remoteMtime, noOverwrite, precond,
                                    [this, task, act, rootPath, localPath, preservedConflict, nowSecs, manifest, summary, resumeAsync](const DownloadResult &res) mutable {
                 m_suppressWatch = false;
                 if (res.ok) {
@@ -1026,14 +1146,19 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
                     SyncStore::statContainedFile(rootPath, act.relativePath, &entry.localMtime,
                                                  &entry.localInode, &entry.localCtimeNs);
                     manifest.insert(act.relativePath, entry);
-                    if (!preservedConflict.isEmpty()) {
+                    const QString savedCopy = !res.preservedConflictRel.isEmpty() ? res.preservedConflictRel : preservedConflict;
+                    if (!savedCopy.isEmpty()) {
                         ++summary.conflicts;
                         logEvent(task, QStringLiteral("conflict"), act.relativePath, entry.size,
-                                 tr("Local copy preserved as %1").arg(preservedConflict));
+                                 tr("Local copy preserved as %1").arg(savedCopy));
                     } else {
                         ++summary.downloaded;
                         logEvent(task, QStringLiteral("download"), act.relativePath, entry.size);
                     }
+                } else if (res.existedConflict) {
+                    ++summary.conflicts;
+                    logEvent(task, QStringLiteral("conflict"), act.relativePath, act.size,
+                             tr("Skipped downloading because a local file was created concurrently."));
                 } else {
                     ++summary.errors;
                     logEvent(task, QStringLiteral("error"), act.relativePath, act.size, res.error, true);
@@ -1046,26 +1171,23 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
         case SyncAction::Kind::ResolveConflictKeepBoth: {
             QString conflictRel;
             QString copyErr;
-            bool copied = false;
-            const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
-            for (int attempt = 0; attempt < 16 && !copied; ++attempt) {
-                conflictRel = conflictCopyName(act.relativePath, nowUtc.addSecs(attempt));
-                if (localFullPath(task, conflictRel).isEmpty()) {
-                    copyErr = tr("Rejected unsafe path.");
-                    break;
-                }
-                m_suppressWatch = true;
-                copied = SyncStore::copyContainedFileAtomically(rootPath, act.relativePath, conflictRel, &copyErr);
-                m_suppressWatch = false;
-            }
+            m_suppressWatch = true;
+            const bool copied = saveConflictCopyNoReplace(rootPath, act.relativePath, &conflictRel, &copyErr);
+            m_suppressWatch = false;
             if (!copied) {
                 ++summary.errors;
                 logEvent(task, QStringLiteral("error"), act.relativePath, act.size, copyErr, true);
                 ++index;
                 continue;
             }
+            DownloadPrecondition precond;
+            if (SyncStore::statContainedFile(rootPath, act.relativePath, nullptr,
+                                             &precond.expectedInode, &precond.expectedCtimeNs,
+                                             &precond.expectedSize)) {
+                precond.checkExisting = true;
+            }
             m_suppressWatch = true;
-            m_client->downloadFile(remotePath, rootPath, act.relativePath, act.remoteMtime, false,
+            m_client->downloadFile(remotePath, rootPath, act.relativePath, act.remoteMtime, false, precond,
                                    [this, task, act, rootPath, localPath, conflictRel, nowSecs, manifest, summary, resumeAsync](const DownloadResult &res) mutable {
                 m_suppressWatch = false;
                 if (res.ok) {
@@ -1089,6 +1211,10 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
                     ++summary.conflicts;
                     logEvent(task, QStringLiteral("conflict"), act.relativePath, entry.size,
                              tr("Local copy preserved as %1").arg(conflictRel));
+                    if (!res.preservedConflictRel.isEmpty()) {
+                        logEvent(task, QStringLiteral("conflict"), act.relativePath, entry.size,
+                                 tr("Local copy preserved as %1").arg(res.preservedConflictRel));
+                    }
                 } else {
                     ++summary.errors;
                     logEvent(task, QStringLiteral("error"), act.relativePath, act.size, res.error, true);
@@ -1100,16 +1226,49 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
 
         case SyncAction::Kind::DeleteRemote: {
             const bool isDir = act.isDir || manifest.value(act.relativePath).isDir;
-            m_client->deletePath(remotePath, isDir, [this, task, act, manifest, summary, resumeAsync](bool ok, const QString &err) mutable {
-                if (ok) {
-                    manifest.remove(act.relativePath);
-                    ++summary.deletedRemote;
-                    logEvent(task, QStringLiteral("delete-remote"), act.relativePath, act.size);
-                } else {
+            auto doDelete = [this, task, act, remotePath, isDir, manifest, summary, resumeAsync]() mutable {
+                m_client->deletePath(remotePath, isDir, [this, task, act, manifest, summary, resumeAsync](bool ok, const QString &err) mutable {
+                    if (ok) {
+                        manifest.remove(act.relativePath);
+                        m_store->clearPendingDelete(task.id, act.relativePath);
+                        ++summary.deletedRemote;
+                        logEvent(task, QStringLiteral("delete-remote"), act.relativePath, act.size);
+                    } else {
+                        ++summary.errors;
+                        logEvent(task, QStringLiteral("error"), act.relativePath, act.size, err, true);
+                    }
+                    resumeAsync(std::move(manifest), summary);
+                });
+            };
+            if (isDir) {
+                doDelete();
+                return;
+            }
+            // Verify the remote file still matches the scanned revision before
+            // deleting so a collaborator's newer save is never destroyed.
+            m_client->statRemoteItem(remotePath,
+                                     [this, task, act, manifest, summary, resumeAsync, doDelete = std::move(doDelete)](
+                                         bool statOk, bool exists, const RemoteItem &cur, const QString &statErr) mutable {
+                if (!statOk) {
                     ++summary.errors;
-                    logEvent(task, QStringLiteral("error"), act.relativePath, act.size, err, true);
+                    logEvent(task, QStringLiteral("error"), act.relativePath, act.size, statErr, true);
+                    resumeAsync(std::move(manifest), summary);
+                    return;
                 }
-                resumeAsync(std::move(manifest), summary);
+                if (!exists) {
+                    manifest.remove(act.relativePath);
+                    m_store->clearPendingDelete(task.id, act.relativePath);
+                    resumeAsync(std::move(manifest), summary);
+                    return;
+                }
+                if (!remoteItemMatchesPrecondition(cur, act)) {
+                    ++summary.conflicts;
+                    logEvent(task, QStringLiteral("conflict"), act.relativePath, act.size,
+                             tr("Remote file changed after scan; skipping remote delete to preserve NAS copy."));
+                    resumeAsync(std::move(manifest), summary);
+                    return;
+                }
+                doDelete();
             });
             return;
         }
@@ -1221,8 +1380,9 @@ void SyncEngine::hydrateFile(const SyncTask &task, const QString &relativePath,
 
     auto locker = std::make_shared<QEventLoopLocker>();
     m_suppressWatch = true;
-    const bool noOverwrite = (entry.state == HydrationState::Online);
-    m_client->downloadFile(remoteFullPath(task, relativePath), rootPath, relativePath, entry.remoteMtime, noOverwrite,
+    // Destination is absent here; always commit with noOverwrite so a
+    // concurrently created local file can never be clobbered.
+    m_client->downloadFile(remoteFullPath(task, relativePath), rootPath, relativePath, entry.remoteMtime, /*noOverwrite=*/true,
                            [this, task, rootPath, binding, relativePath, localPath, locker, taskLock = std::move(taskLock), callback](const DownloadResult &res) mutable {
         auto releaseLock = [&taskLock]() {
             if (taskLock) {
@@ -1262,6 +1422,7 @@ void SyncEngine::hydrateFile(const SyncTask &task, const QString &relativePath,
                 callback(false, {}, tr("Could not save sync state: %1").arg(saveErr));
             return;
         }
+        m_store->clearPendingDelete(task.id, relativePath);
         releaseLock();
         emit manifestChanged(task.id);
         logEvent(task, QStringLiteral("hydrate"), relativePath, updated.size);
@@ -1274,6 +1435,16 @@ bool SyncEngine::offloadFileLocked(const SyncTask &task, const QString &relative
     if (!isSafeTaskRoot(m_store, task)) {
         if (error)
             *error = tr("Rejected unsafe path.");
+        return false;
+    }
+    if (!m_client || !m_client->isConnected()) {
+        if (error)
+            *error = tr("Connect to your Synology NAS to verify the remote copy before freeing space.");
+        return false;
+    }
+    if (m_activeWriterChecker && m_activeWriterChecker(task.id, relativePath)) {
+        if (error)
+            *error = tr("Cannot free space while this file is open for writing.");
         return false;
     }
 
@@ -1311,10 +1482,61 @@ bool SyncEngine::offloadFileLocked(const SyncTask &task, const QString &relative
         }
     }
 
+    // Require live evidence from the NAS that the matching remote revision is
+    // still present and recoverable before unlinking the local copy.
+    bool statDone = false;
+    bool statOk = false;
+    bool remoteExists = false;
+    RemoteItem remoteCur;
+    QString statErr;
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    timeout.setInterval(15000);
+    connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start();
+
+    m_client->statRemoteItem(remoteFullPath(task, relativePath),
+                             [&](bool ok, bool exists, const RemoteItem &cur, const QString &err) {
+        statDone = true;
+        statOk = ok;
+        remoteExists = exists;
+        remoteCur = cur;
+        statErr = err;
+        loop.quit();
+    });
+    if (!statDone)
+        loop.exec();
+    timeout.stop();
+
+    if (!statDone || !statOk || !remoteExists || !remoteItemMatchesEntry(remoteCur, entry)) {
+        if (error) {
+            *error = (!statDone || !statOk)
+                ? (statErr.isEmpty() ? tr("Could not verify a matching copy on the NAS. Sync before freeing space.") : statErr)
+                : tr("Could not verify a matching copy on the NAS. Sync before freeing space.");
+        }
+        return false;
+    }
+
+    // Re-check active writers and local bytes right before unlinking so a
+    // writer that opened or edited the file during the NAS stat is never lost.
+    if (m_activeWriterChecker && m_activeWriterChecker(task.id, relativePath)) {
+        if (error)
+            *error = tr("Cannot free space while this file is open for writing.");
+        return false;
+    }
+    if (QFileInfo::exists(localPath) && !localContentVerifiedForEviction(rootPath, relativePath, entry)) {
+        if (error)
+            *error = tr("This file has unsynced local changes. Sync before freeing space.");
+        return false;
+    }
+
     // Persist Online state BEFORE unlinking the local file.
     const SyncEntry previousEntry = entry;
     entry.state = HydrationState::Online;
     entry.localMtime = 0;
+    entry.localInode = 0;
+    entry.localCtimeNs = 0;
     manifest.insert(relativePath, entry);
 
     QString saveErr;
@@ -1324,7 +1546,7 @@ bool SyncEngine::offloadFileLocked(const SyncTask &task, const QString &relative
         return false;
     }
 
-    if (info.exists()) {
+    if (QFileInfo::exists(localPath)) {
         QString rmErr;
         m_suppressWatch = true;
         const bool removed = SyncStore::removeContained(rootPath, relativePath, false, &rmErr);

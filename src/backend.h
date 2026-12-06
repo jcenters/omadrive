@@ -169,6 +169,7 @@ signals:
 
 private:
     int findTaskIndex(const QString &id) const;
+    bool reloadConfigFromDisk();
     void rebuildTasksVariant();
     void rebuildSelectedFiles();
     void rebuildActivityVariant();
@@ -197,6 +198,7 @@ private:
 
     int m_selectedTaskIndex = -1;
     bool m_connecting = false;
+    quint64 m_connectGeneration = 0;
     bool m_otpRequired = false;
     QString m_connectionError;
     QString m_pendingCertSha256;
