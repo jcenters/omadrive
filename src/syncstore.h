@@ -48,6 +48,9 @@ public:
     static bool copyContainedFileAtomically(const QString &rootPath, const QString &srcRelPath,
                                             const QString &dstRelPath, QString *error = nullptr);
     static QString sha256ContainedFile(const QString &rootPath, const QString &relativePath, qint64 *sizeOut = nullptr);
+    static bool statContainedFile(const QString &rootPath, const QString &relativePath,
+                                  qint64 *mtimeSecsOut = nullptr, quint64 *inodeOut = nullptr,
+                                  qint64 *ctimeNsOut = nullptr);
     static bool ensurePrivateDir(const QString &path);
     static bool isIgnored(const QString &relativePath, const QStringList &patterns);
     static LocalScanResult scanLocalDirectory(const QString &rootPath, const QStringList &ignorePatterns);

@@ -82,6 +82,9 @@ bool scanDirFd(int dirFd, const QString &relPrefix, const QStringList &ignorePat
         entry.state = HydrationState::Hydrated;
         const qint64 atime = static_cast<qint64>(st.st_atim.tv_sec);
         entry.lastAccessedAt = atime > 0 ? atime : entry.localMtime;
+        entry.localInode = static_cast<quint64>(st.st_ino);
+        entry.localCtimeNs = static_cast<qint64>(st.st_ctim.tv_sec) * 1000000000LL
+            + static_cast<qint64>(st.st_ctim.tv_nsec);
         entries->insert(rel, entry);
 
         if (entry.isDir) {
@@ -295,6 +298,8 @@ QJsonObject SyncEntry::toJson() const {
         {QStringLiteral("state"), hydrationStateToString(state)},
         {QStringLiteral("lastAccessedAt"), lastAccessedAt},
         {QStringLiteral("contentSha256"), contentSha256},
+        {QStringLiteral("localInode"), static_cast<qint64>(localInode)},
+        {QStringLiteral("localCtimeNs"), localCtimeNs},
     };
 }
 
@@ -308,6 +313,8 @@ SyncEntry SyncEntry::fromJson(const QString &relPath, const QJsonObject &obj) {
     entry.state = hydrationStateFromString(obj.value(QStringLiteral("state")).toString());
     entry.lastAccessedAt = obj.value(QStringLiteral("lastAccessedAt")).toInteger(0);
     entry.contentSha256 = obj.value(QStringLiteral("contentSha256")).toString().trimmed().toLower();
+    entry.localInode = static_cast<quint64>(qMax<qint64>(0, obj.value(QStringLiteral("localInode")).toInteger(0)));
+    entry.localCtimeNs = obj.value(QStringLiteral("localCtimeNs")).toInteger(0);
     return entry;
 }
 
@@ -762,6 +769,29 @@ QString SyncStore::sha256ContainedFile(const QString &rootPath, const QString &r
     if (sizeOut)
         *sizeOut = total;
     return QString::fromLatin1(hash.result().toHex()).toLower();
+}
+
+bool SyncStore::statContainedFile(const QString &rootPath, const QString &relativePath,
+                                  qint64 *mtimeSecsOut, quint64 *inodeOut, qint64 *ctimeNsOut) {
+    QString leaf;
+    const int dirFd = openContainedParentDir(rootPath, relativePath, false, &leaf);
+    if (dirFd < 0)
+        return false;
+    struct stat st{};
+    const QByteArray leafUtf8 = leaf.toUtf8();
+    const bool ok = (::fstatat(dirFd, leafUtf8.constData(), &st, AT_SYMLINK_NOFOLLOW) == 0) && !S_ISLNK(st.st_mode);
+    ::close(dirFd);
+    if (!ok)
+        return false;
+    if (mtimeSecsOut)
+        *mtimeSecsOut = static_cast<qint64>(st.st_mtim.tv_sec);
+    if (inodeOut)
+        *inodeOut = static_cast<quint64>(st.st_ino);
+    if (ctimeNsOut) {
+        *ctimeNsOut = static_cast<qint64>(st.st_ctim.tv_sec) * 1000000000LL
+            + static_cast<qint64>(st.st_ctim.tv_nsec);
+    }
+    return true;
 }
 
 bool SyncStore::writeJsonAtomically(const QString &path, const QByteArray &data, QString *error) const {

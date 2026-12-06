@@ -69,6 +69,8 @@ struct SyncEntry {
     HydrationState state = HydrationState::Hydrated;
     qint64 lastAccessedAt = 0;
     QString contentSha256;
+    quint64 localInode = 0;
+    qint64 localCtimeNs = 0;
 
     QJsonObject toJson() const;
     static SyncEntry fromJson(const QString &relPath, const QJsonObject &obj);

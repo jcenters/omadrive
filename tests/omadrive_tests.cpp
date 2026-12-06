@@ -23,6 +23,7 @@
 #include <QTemporaryDir>
 #include <QUrlQuery>
 #include <QtTest>
+#include <random>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -216,6 +217,25 @@ public:
     QString currentUser;
     bool holdNextListTree = false;
     std::function<void()> heldListTree;
+    bool asyncCallbacks = false;
+    double faultRate = 0.0;
+    std::mt19937 *faultRng = nullptr;
+
+    bool shouldInjectFault() {
+        if (!faultRng || faultRate <= 0.0)
+            return false;
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        return dist(*faultRng) < faultRate;
+    }
+
+    void dispatch(std::function<void()> fn) {
+        if (!fn)
+            return;
+        if (asyncCallbacks)
+            QTimer::singleShot(0, this, std::move(fn));
+        else
+            fn();
+    }
 
     void releaseHeldListTree() {
         if (heldListTree) {
@@ -273,6 +293,10 @@ public:
     void listTree(const QString &remotePath, const QStringList &ignorePatterns,
                   std::function<void(bool, const SyncManifest &, const QString &)> cb) override {
         auto run = [this, remotePath, ignorePatterns, cb]() {
+            if (shouldInjectFault()) {
+                dispatch([cb]() { if (cb) cb(false, {}, QStringLiteral("Injected listTree fault")); });
+                return;
+            }
             const QString root = normalizeRemotePath(remotePath);
             const QString prefix = root == QLatin1String("/") ? QStringLiteral("/") : root + QLatin1Char('/');
             SyncManifest manifest;
@@ -290,8 +314,7 @@ public:
                 e.state = HydrationState::Online;
                 manifest.insert(rel, e);
             }
-            if (cb)
-                cb(true, manifest, {});
+            dispatch([cb, manifest]() { if (cb) cb(true, manifest, {}); });
         };
         if (holdNextListTree) {
             holdNextListTree = false;
@@ -302,58 +325,63 @@ public:
     }
 
     void createFolder(const QString &remotePath, std::function<void(bool, const QString &)> cb) override {
+        if (shouldInjectFault()) {
+            dispatch([cb]() { if (cb) cb(false, QStringLiteral("Injected createFolder fault")); });
+            return;
+        }
         files.insert(normalizeRemotePath(remotePath), {true, {}, QDateTime::currentSecsSinceEpoch()});
-        if (cb)
-            cb(true, {});
+        dispatch([cb]() { if (cb) cb(true, {}); });
     }
 
     void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
                     qint64 localMtimeSecs, std::function<void(const UploadResult &)> cb) override {
+        if (shouldInjectFault()) {
+            dispatch([cb]() { if (cb) cb({false, 0, 0, {}, QStringLiteral("Injected upload fault")}); });
+            return;
+        }
         QString err;
         const int fd = SyncStore::openContainedReadOnly(localRootPath, relativePath, &err);
         if (fd < 0) {
-            if (cb)
-                cb({false, 0, 0, {}, err});
+            dispatch([cb, err]() { if (cb) cb({false, 0, 0, {}, err}); });
             return;
         }
         QFile f;
         if (!f.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
-            if (cb)
-                cb({false, 0, 0, {}, f.errorString()});
+            const QString ferr = f.errorString();
+            dispatch([cb, ferr]() { if (cb) cb({false, 0, 0, {}, ferr}); });
             return;
         }
         const QByteArray bytes = f.readAll();
         const QString sha = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()).toLower();
         const qint64 mtime = localMtimeSecs > 0 ? localMtimeSecs : QDateTime::currentSecsSinceEpoch();
         files.insert(normalizeRemotePath(remotePath), {false, bytes, mtime});
-        if (cb)
-            cb({true, mtime, bytes.size(), sha, {}});
+        dispatch([cb, mtime, bytes, sha]() { if (cb) cb({true, mtime, bytes.size(), sha, {}}); });
     }
 
     void downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
                       qint64 remoteMtimeSecs, bool noOverwrite,
                       std::function<void(const DownloadResult &)> cb) override {
+        if (shouldInjectFault()) {
+            dispatch([cb]() { if (cb) cb({false, 0, {}, QStringLiteral("Injected download fault")}); });
+            return;
+        }
         const QString norm = normalizeRemotePath(remotePath);
-        if (!files.contains(norm)) {
-            if (cb)
-                cb({false, 0, {}, QStringLiteral("Missing remote file")});
+        if (!files.contains(norm) || files.value(norm).isDir) {
+            dispatch([cb]() { if (cb) cb({false, 0, {}, QStringLiteral("Missing remote file")}); });
             return;
         }
         const QString localPath = SyncStore::resolveContainedPath(localRootPath, relativePath);
         if (localPath.isEmpty()) {
-            if (cb)
-                cb({false, 0, {}, QStringLiteral("Rejected unsafe path.")});
+            dispatch([cb]() { if (cb) cb({false, 0, {}, QStringLiteral("Rejected unsafe path.")}); });
             return;
         }
         if (noOverwrite && QFileInfo::exists(localPath)) {
-            if (cb)
-                cb({false, 0, {}, QStringLiteral("File already exists")});
+            dispatch([cb]() { if (cb) cb({false, 0, {}, QStringLiteral("File already exists")}); });
             return;
         }
         const QByteArray bytes = files.value(norm).content;
         if (!write(localPath, bytes)) {
-            if (cb)
-                cb({false, 0, {}, QStringLiteral("Write failed")});
+            dispatch([cb]() { if (cb) cb({false, 0, {}, QStringLiteral("Write failed")}); });
             return;
         }
         if (remoteMtimeSecs > 0) {
@@ -364,25 +392,26 @@ public:
             }
         }
         const QString sha = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()).toLower();
-        if (cb)
-            cb({true, bytes.size(), sha, {}});
+        dispatch([cb, bytes, sha]() { if (cb) cb({true, bytes.size(), sha, {}}); });
     }
 
     void deletePath(const QString &remotePath, bool isDir, std::function<void(bool, const QString &)> cb) override {
+        if (shouldInjectFault()) {
+            dispatch([cb]() { if (cb) cb(false, QStringLiteral("Injected delete fault")); });
+            return;
+        }
         const QString norm = normalizeRemotePath(remotePath);
         if (isDir) {
             const QString prefix = norm + QLatin1Char('/');
             for (const QString &key : files.keys()) {
                 if (key.startsWith(prefix)) {
-                    if (cb)
-                        cb(true, {});
+                    dispatch([cb]() { if (cb) cb(true, {}); });
                     return;
                 }
             }
         }
         files.remove(norm);
-        if (cb)
-            cb(true, {});
+        dispatch([cb]() { if (cb) cb(true, {}); });
     }
 };
 
@@ -1866,6 +1895,382 @@ private slots:
             QVERIFY(!ok);
             QVERIFY2(!tlsServer.sawLoginRequest, "Credentials must never be sent after TLS certificate swap");
             QVERIFY(connectErr.contains("fingerprint", Qt::CaseInsensitive));
+        }
+    }
+
+    void randomizedSyncInvariantsFuzz() {
+        const int stepsPerScenario = qMax(20, qEnvironmentVariableIntValue("OMADRIVE_FUZZ_STEPS") > 0
+                                                  ? qEnvironmentVariableIntValue("OMADRIVE_FUZZ_STEPS")
+                                                  : 80);
+
+        struct Scenario {
+            const char *name;
+            uint32_t seed;
+            SyncDirection direction;
+            bool smartSync;
+            bool asyncCallbacks;
+            double faultRate;
+        };
+
+        const QList<Scenario> scenarios{
+            {"two-way-smart-sync", 1001, SyncDirection::TwoWay, true, false, 0.0},
+            {"two-way-smart-async-chaos", 2002, SyncDirection::TwoWay, true, true, 0.25},
+            {"two-way-full-sync", 3003, SyncDirection::TwoWay, false, false, 0.0},
+            {"two-way-full-async-chaos", 4004, SyncDirection::TwoWay, false, true, 0.25},
+            {"download-only-smart-isolation", 5005, SyncDirection::DownloadOnly, true, true, 0.15},
+            {"upload-only-isolation", 6006, SyncDirection::UploadOnly, false, true, 0.15},
+        };
+
+        const QStringList pathPool{
+            QStringLiteral("alpha.txt"),
+            QStringLiteral("beta.bin"),
+            QStringLiteral("docs/report.md"),
+            QStringLiteral("docs/notes.txt"),
+            QStringLiteral("deep/sub/data.json"),
+            QStringLiteral("deep/sub/pic.dat"),
+            QStringLiteral("trailing space .txt"),
+        };
+
+        auto readAllLocalRegularFiles = [](const QString &root) -> QHash<QString, QByteArray> {
+            QHash<QString, QByteArray> out;
+            std::function<void(const QString &, const QString &)> walk = [&](const QString &dirPath, const QString &prefix) {
+                QDir d(dirPath);
+                for (const QFileInfo &fi : d.entryInfoList(QDir::Files | QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)) {
+                    if (fi.isSymLink())
+                        continue;
+                    const QString rel = prefix.isEmpty() ? fi.fileName() : prefix + QLatin1Char('/') + fi.fileName();
+                    if (fi.isDir()) {
+                        walk(fi.absoluteFilePath(), rel);
+                    } else if (fi.isFile()) {
+                        QFile f(fi.absoluteFilePath());
+                        if (f.open(QIODevice::ReadOnly))
+                            out.insert(rel, f.readAll());
+                    }
+                }
+            };
+            walk(root, {});
+            return out;
+        };
+
+        for (const Scenario &sc : scenarios) {
+            std::mt19937 rng(sc.seed);
+            QTemporaryDir dir, outsideSentinel;
+            const QString sentinelFile = outsideSentinel.filePath("secret.txt");
+            QVERIFY(write(sentinelFile, "OUTSIDE-SENTINEL-DO-NOT-TOUCH"));
+
+            SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+            FakeRemoteClient client;
+            client.connected = true;
+            client.currentHost = QStringLiteral("https://nas.local:5001");
+            client.currentUser = QStringLiteral("alex");
+            client.asyncCallbacks = sc.asyncCallbacks;
+            client.faultRate = sc.faultRate;
+            client.faultRng = &rng;
+
+            SyncTask task;
+            task.id = QStringLiteral("fuzz_%1").arg(sc.seed);
+            task.name = QString::fromLatin1(sc.name);
+            task.localPath = dir.filePath("local");
+            task.remotePath = QStringLiteral("/home/Drive");
+            task.direction = sc.direction;
+            task.conflictPolicy = ConflictPolicy::KeepBoth;
+            task.smartSync = sc.smartSync;
+            task.offloadAfterDays = 1;
+            task.cacheQuotaMB = 0;
+            task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+            QVERIFY(QDir().mkpath(task.localPath));
+
+            // Plant hostile symlinks (file + directory) inside local sync root.
+            QVERIFY(QFile::link(sentinelFile, dir.filePath("local/evil_link.txt")));
+            QVERIFY(QFile::link(outsideSentinel.path(), dir.filePath("local/evil_dir")));
+
+            SyncEngine engine(&store, &client);
+
+            // Ground-truth oracle:
+            // - unackedLocalEdits: unuploaded local user edits that MUST NEVER be silently lost.
+            // - everSyncedOnNas: exact file payloads confirmed to have existed on the NAS for each path.
+            QHash<QString, QByteArray> unackedLocalEdits;
+            QHash<QString, QSet<QByteArray>> everSyncedOnNas;
+            qint64 fakeClock = 1700001000;
+            QStringList trace;
+
+            auto tailTrace = [&]() -> QString {
+                const qsizetype start = qMax<qsizetype>(0, trace.size() - 35);
+                return trace.mid(start).join(QLatin1Char('\n'));
+            };
+
+            auto checkSentinel = [&](const QString &ctx) {
+                QFile sf(sentinelFile);
+                QVERIFY2(sf.open(QIODevice::ReadOnly), qPrintable(ctx + ": sentinel missing"));
+                QVERIFY2(sf.readAll() == QByteArray("OUTSIDE-SENTINEL-DO-NOT-TOUCH"),
+                         qPrintable(ctx + ": sentinel modified"));
+                for (auto it = client.files.begin(); it != client.files.end(); ++it) {
+                    QVERIFY2(it.value().content != QByteArray("OUTSIDE-SENTINEL-DO-NOT-TOUCH"),
+                             qPrintable(ctx + ": sentinel leaked to NAS at " + it.key()));
+                }
+            };
+
+            auto recordNasState = [&]() {
+                for (auto it = client.files.begin(); it != client.files.end(); ++it) {
+                    if (!it.value().isDir && it.key().startsWith(QLatin1String("/home/Drive/")))
+                        everSyncedOnNas[it.key().mid(12)].insert(it.value().content);
+                }
+            };
+
+            auto checkUnackedLocalEditsPreserved = [&](const QString &ctx) {
+                recordNasState();
+                const QHash<QString, QByteArray> diskFiles = readAllLocalRegularFiles(task.localPath);
+                QStringList syncedKeys;
+                for (auto it = unackedLocalEdits.begin(); it != unackedLocalEdits.end(); ++it) {
+                    const QString &rel = it.key();
+                    const QByteArray &want = it.value();
+                    const QString remKey = QStringLiteral("/home/Drive/") + rel;
+                    bool syncedToNas = client.files.contains(remKey) && !client.files.value(remKey).isDir
+                        && client.files.value(remKey).content == want;
+                    if (!syncedToNas) {
+                        for (auto rit = client.files.begin(); rit != client.files.end(); ++rit) {
+                            if (!rit.value().isDir && rit.key().contains(QLatin1String(" (conflict "))
+                                && rit.value().content == want) {
+                                syncedToNas = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (syncedToNas) {
+                        syncedKeys.append(rel);
+                        continue;
+                    }
+                    bool foundLocally = (diskFiles.value(rel) == want);
+                    if (!foundLocally) {
+                        for (auto dit = diskFiles.begin(); dit != diskFiles.end(); ++dit) {
+                            if (dit.key().contains(QLatin1String(" (conflict ")) && dit.value() == want) {
+                                foundLocally = true;
+                                break;
+                            }
+                        }
+                    }
+                    QVERIFY2(foundLocally,
+                             qPrintable(QStringLiteral("[%1] LOST LOCAL EDIT for %2 (want=%3)\nTrace:\n%4")
+                                            .arg(ctx, rel, QString::fromLatin1(want), tailTrace())));
+                }
+                for (const QString &k : syncedKeys)
+                    unackedLocalEdits.remove(k);
+            };
+
+            auto checkLockReleased = [&](const QString &ctx) {
+                auto lk = store.lockTask(task.id);
+                QVERIFY2(lk != nullptr, qPrintable(ctx + ": task lock still held!"));
+            };
+
+            auto runSync = [&](bool dryRun, bool *outOk = nullptr) {
+                bool done = false;
+                bool ok = false;
+                engine.syncTask(task, dryRun, [&](bool r, const SyncSummary &, const QString &) {
+                    ok = r;
+                    done = true;
+                });
+                QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+                if (outOk)
+                    *outOk = ok;
+            };
+
+            for (int step = 0; step < stepsPerScenario; ++step) {
+                fakeClock += 10;
+                const QString rel = pathPool.at(rng() % static_cast<size_t>(pathPool.size()));
+                const QString localPath = dir.filePath(QStringLiteral("local/") + rel);
+                const QString remPath = QStringLiteral("/home/Drive/") + rel;
+                const QString ctx = QStringLiteral("%1 seed=%2 step=%3").arg(sc.name).arg(sc.seed).arg(step);
+
+                const int op = static_cast<int>(rng() % 100);
+                if (op < 20) {
+                    // Local create or edit (half the time: adversarial same-size + identical-mtime rewrite!).
+                    const bool exists = QFileInfo::exists(localPath) && QFileInfo(localPath).isFile();
+                    const bool sameSizeSameMtime = exists && ((rng() % 2) == 0);
+                    QByteArray payload;
+                    QDateTime preservedMtime;
+                    if (sameSizeSameMtime) {
+                        const QFileInfo fi(localPath);
+                        const qint64 oldSize = fi.size();
+                        preservedMtime = fi.lastModified();
+                        payload = QByteArray::number(step).rightJustified(qMax<qint64>(1, oldSize), 'E');
+                        if (payload.size() > oldSize)
+                            payload = payload.right(oldSize);
+                        trace.append(QStringLiteral("step %1: local SAME-SIZE/MTIME edit %2 (%3 bytes)").arg(step).arg(rel).arg(payload.size()));
+                    } else {
+                        payload = QStringLiteral("L-%1-%2-%3").arg(sc.seed).arg(step).arg(rng() % 10000).toUtf8();
+                        trace.append(QStringLiteral("step %1: local edit %2").arg(step).arg(rel));
+                    }
+                    QVERIFY(write(localPath, payload));
+                    if (sameSizeSameMtime && preservedMtime.isValid()) {
+                        QFile f(localPath);
+                        QVERIFY(f.open(QIODevice::ReadWrite));
+                        f.setFileTime(preservedMtime, QFileDevice::FileModificationTime);
+                    }
+                    unackedLocalEdits.insert(rel, payload);
+                } else if (op < 36) {
+                    // Remote create or edit.
+                    const QByteArray payload = QStringLiteral("R-%1-%2-%3").arg(sc.seed).arg(step).arg(rng() % 10000).toUtf8();
+                    // Ensure parent dirs exist on remote.
+                    const int slash = rel.lastIndexOf(QLatin1Char('/'));
+                    if (slash > 0) {
+                        const QStringList segs = rel.left(slash).split(QLatin1Char('/'));
+                        QString cur = QStringLiteral("/home/Drive");
+                        for (const QString &seg : segs) {
+                            cur += QLatin1Char('/') + seg;
+                            if (!client.files.contains(cur))
+                                client.files.insert(cur, {true, {}, fakeClock});
+                        }
+                    }
+                    client.files.insert(remPath, {false, payload, fakeClock});
+                    trace.append(QStringLiteral("step %1: remote edit %2").arg(step).arg(rel));
+                } else if (op < 44) {
+                    // Local explicit user delete.
+                    if (QFileInfo::exists(localPath) && QFileInfo(localPath).isFile()) {
+                        QFile::remove(localPath);
+                        unackedLocalEdits.remove(rel);
+                        trace.append(QStringLiteral("step %1: local delete %2").arg(step).arg(rel));
+                    }
+                } else if (op < 52) {
+                    // Remote delete.
+                    if (client.files.contains(remPath) && !client.files.value(remPath).isDir) {
+                        client.files.remove(remPath);
+                        trace.append(QStringLiteral("step %1: remote delete %2").arg(step).arg(rel));
+                    }
+                } else if (op < 74) {
+                    // Sync (with one-way isolation assertions!).
+                    const bool dryRun = ((rng() % 8) == 0);
+                    const auto remoteBefore = client.files;
+                    const auto localBefore = readAllLocalRegularFiles(task.localPath);
+                    trace.append(QStringLiteral("step %1: sync(dryRun=%2)").arg(step).arg(dryRun));
+                    runSync(dryRun);
+                    checkLockReleased(ctx);
+
+                    if (dryRun) {
+                        QVERIFY2(readAllLocalRegularFiles(task.localPath) == localBefore,
+                                 qPrintable(ctx + ": dryRun mutated local files!"));
+                        QVERIFY2(client.files.keys() == remoteBefore.keys(),
+                                 qPrintable(ctx + ": dryRun mutated remote files!"));
+                    }
+                    if (sc.direction == SyncDirection::DownloadOnly) {
+                        QVERIFY2(client.files.size() == remoteBefore.size(),
+                                 qPrintable(ctx + ": DownloadOnly mutated NAS file count!"));
+                        for (auto it = remoteBefore.begin(); it != remoteBefore.end(); ++it) {
+                            QVERIFY2(client.files.contains(it.key())
+                                         && client.files.value(it.key()).content == it.value().content,
+                                     qPrintable(ctx + ": DownloadOnly mutated NAS file " + it.key()));
+                        }
+                    }
+                    if (sc.direction == SyncDirection::UploadOnly) {
+                        QVERIFY2(readAllLocalRegularFiles(task.localPath) == localBefore,
+                                 qPrintable(ctx + ": UploadOnly mutated local files!"));
+                    }
+                } else if (op < 82) {
+                    // On-demand hydrate (adversarially even if a local file exists!).
+                    trace.append(QStringLiteral("step %1: hydrate %2").arg(step).arg(rel));
+                    bool done = false;
+                    engine.hydrateFile(task, rel, [&](bool, const QString &, const QString &) { done = true; });
+                    QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+                    checkLockReleased(ctx);
+                } else if (op < 88) {
+                    // Pin / Unpin.
+                    const bool pin = ((rng() % 2) == 0);
+                    trace.append(QStringLiteral("step %1: pin(%2) %3").arg(step).arg(pin).arg(rel));
+                    bool done = false;
+                    engine.pinFile(task, rel, pin, [&](bool, const QString &) { done = true; });
+                    QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
+                    checkLockReleased(ctx);
+                } else if (op < 94) {
+                    // Manual offload: if file removed locally, exact bytes MUST exist on NAS!
+                    const auto localBefore = readAllLocalRegularFiles(task.localPath);
+                    trace.append(QStringLiteral("step %1: offload %2").arg(step).arg(rel));
+                    QString err;
+                    engine.offloadFile(task, rel, &err);
+                    checkLockReleased(ctx);
+                    if (localBefore.contains(rel) && !QFileInfo::exists(localPath)) {
+                        const QByteArray evicted = localBefore.value(rel);
+                        QVERIFY2(!(unackedLocalEdits.contains(rel) && unackedLocalEdits.value(rel) == evicted)
+                                     && everSyncedOnNas.value(rel).contains(evicted),
+                                 qPrintable(ctx + ": offloadFile evicted " + rel + " without verified NAS copy!\nTrace:\n" + tailTrace()));
+                        QCOMPARE(store.loadManifest(task.id).value(rel).state, HydrationState::Online);
+                    }
+                } else if (op < 98) {
+                    // Auto-offload in the future: pinned files NEVER evicted, evicted files MUST match verified NAS copy!
+                    const auto localBefore = readAllLocalRegularFiles(task.localPath);
+                    const SyncManifest manifestBefore = store.loadManifest(task.id);
+                    trace.append(QStringLiteral("step %1: runAutoOffload").arg(step));
+                    engine.runAutoOffload(task, QDateTime::currentSecsSinceEpoch() + 30 * 86400);
+                    checkLockReleased(ctx);
+                    const auto localAfter = readAllLocalRegularFiles(task.localPath);
+                    const SyncManifest manifestAfter = store.loadManifest(task.id);
+                    for (auto it = localBefore.begin(); it != localBefore.end(); ++it) {
+                        if (!localAfter.contains(it.key())) {
+                            QVERIFY2(manifestBefore.value(it.key()).state != HydrationState::Pinned,
+                                     qPrintable(ctx + ": runAutoOffload evicted pinned file " + it.key()));
+                            QVERIFY2(!(unackedLocalEdits.contains(it.key()) && unackedLocalEdits.value(it.key()) == it.value())
+                                         && everSyncedOnNas.value(it.key()).contains(it.value()),
+                                     qPrintable(ctx + ": runAutoOffload evicted " + it.key() + " without verified NAS copy!\nTrace:\n" + tailTrace()));
+                            QCOMPARE(manifestAfter.value(it.key()).state, HydrationState::Online);
+                        }
+                    }
+                } else if (::geteuid() != 0 && QFileInfo::exists(dir.filePath("local/docs"))) {
+                    // Temporarily chmod 000 docs subdir -> sync MUST fail and delete ZERO remote files!
+                    const QByteArray docsDir = dir.filePath("local/docs").toUtf8();
+                    const auto remoteBefore = client.files;
+                    if (::chmod(docsDir.constData(), 0000) == 0) {
+                        struct ChmodRestore {
+                            QByteArray p;
+                            ~ChmodRestore() { ::chmod(p.constData(), 0700); }
+                        } restore{docsDir};
+                        trace.append(QStringLiteral("step %1: chmod 000 docs + sync").arg(step));
+                        bool ok = true;
+                        runSync(false, &ok);
+                        QVERIFY2(!ok, qPrintable(ctx + ": sync succeeded despite unreadable docs/"));
+                        QVERIFY2(client.files.size() == remoteBefore.size(),
+                                 qPrintable(ctx + ": unreadable dir caused remote deletions!"));
+                    }
+                }
+
+                // Assert invariants after EVERY single step!
+                checkSentinel(ctx);
+                checkUnackedLocalEditsPreserved(ctx);
+                if (QTest::currentTestFailed())
+                    return;
+            }
+
+            // Disable chaos faults and run a final clean convergence sync.
+            client.faultRate = 0.0;
+            client.connected = true;
+            bool finalOk = false;
+            runSync(false, &finalOk);
+            const QString finalCtx = QStringLiteral("%1 seed=%2 final").arg(sc.name).arg(sc.seed);
+            QVERIFY2(finalOk, qPrintable(finalCtx + ": final clean sync failed!\nTrace:\n" + trace.join('\n')));
+            checkLockReleased(finalCtx);
+            checkSentinel(finalCtx);
+            checkUnackedLocalEditsPreserved(finalCtx);
+
+            // Verify zero leftover temp files and manifest/disk SHA-256 consistency.
+            const auto finalDisk = readAllLocalRegularFiles(task.localPath);
+            for (const QString &rel : finalDisk.keys())
+                QVERIFY2(!rel.contains(QLatin1String(".omadrive-tmp-")), qPrintable(finalCtx + ": leftover temp file " + rel));
+
+            const SyncManifest finalManifest = store.loadManifest(task.id);
+            for (auto it = finalManifest.begin(); it != finalManifest.end(); ++it) {
+                const SyncEntry &e = it.value();
+                if (e.isDir)
+                    continue;
+                if (e.state == HydrationState::Online) {
+                    const QString rk = QStringLiteral("/home/Drive/") + e.relativePath;
+                    if (sc.direction == SyncDirection::TwoWay)
+                        QVERIFY2(client.files.contains(rk), qPrintable(finalCtx + ": Online entry missing on NAS: " + e.relativePath));
+                } else if (finalDisk.contains(e.relativePath) && !e.contentSha256.isEmpty()) {
+                    const QString diskSha = QString::fromLatin1(
+                        QCryptographicHash::hash(finalDisk.value(e.relativePath), QCryptographicHash::Sha256).toHex()).toLower();
+                    // In DownloadOnly/UploadOnly a locally modified file may legitimately differ from baseline;
+                    // in TwoWay after a clean sync, every manifested local file must match its recorded SHA-256.
+                    if (sc.direction == SyncDirection::TwoWay)
+                        QCOMPARE(diskSha, e.contentSha256);
+                }
+            }
         }
     }
 
