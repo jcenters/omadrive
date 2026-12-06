@@ -1,5 +1,6 @@
 #include "syncstore.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -10,6 +11,11 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QUuid>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 QString syncDirectionToString(SyncDirection dir) {
     switch (dir) {
@@ -195,6 +201,7 @@ QJsonObject SyncEntry::toJson() const {
         {QStringLiteral("remoteMtime"), remoteMtime},
         {QStringLiteral("state"), hydrationStateToString(state)},
         {QStringLiteral("lastAccessedAt"), lastAccessedAt},
+        {QStringLiteral("contentSha256"), contentSha256},
     };
 }
 
@@ -207,7 +214,26 @@ SyncEntry SyncEntry::fromJson(const QString &relPath, const QJsonObject &obj) {
     entry.remoteMtime = obj.value(QStringLiteral("remoteMtime")).toInteger(0);
     entry.state = hydrationStateFromString(obj.value(QStringLiteral("state")).toString());
     entry.lastAccessedAt = obj.value(QStringLiteral("lastAccessedAt")).toInteger(0);
+    entry.contentSha256 = obj.value(QStringLiteral("contentSha256")).toString().trimmed().toLower();
     return entry;
+}
+
+QJsonObject ManifestBinding::toJson() const {
+    return {
+        {QStringLiteral("host"), host},
+        {QStringLiteral("username"), username},
+        {QStringLiteral("localPath"), localPath},
+        {QStringLiteral("remotePath"), remotePath},
+    };
+}
+
+ManifestBinding ManifestBinding::fromJson(const QJsonObject &obj) {
+    ManifestBinding b;
+    b.host = obj.value(QStringLiteral("host")).toString();
+    b.username = obj.value(QStringLiteral("username")).toString();
+    b.localPath = obj.value(QStringLiteral("localPath")).toString();
+    b.remotePath = obj.value(QStringLiteral("remotePath")).toString();
+    return b;
 }
 
 QJsonObject ActivityEvent::toJson() const {
@@ -303,16 +329,22 @@ bool SyncStore::isSafeLocalSyncRoot(const QString &localPath, QString *reason) {
         return false;
     }
 
-    const QStringList sensitivePaths{
-        home + QStringLiteral("/.ssh"),
-        home + QStringLiteral("/.gnupg"),
-        home + QStringLiteral("/.config"),
-        home + QStringLiteral("/.local/share/keyrings"),
-        canonicalHome + QStringLiteral("/.ssh"),
-        canonicalHome + QStringLiteral("/.gnupg"),
-        canonicalHome + QStringLiteral("/.config"),
-        canonicalHome + QStringLiteral("/.local/share/keyrings"),
+    const QStringList sensitiveSuffixes{
+        QStringLiteral("/.ssh"),
+        QStringLiteral("/.gnupg"),
+        QStringLiteral("/.config"),
+        QStringLiteral("/.local/share/keyrings"),
+        QStringLiteral("/.local/share/kwalletd"),
+        QStringLiteral("/.aws"),
+        QStringLiteral("/.password-store"),
+        QStringLiteral("/.mozilla"),
+        QStringLiteral("/.kube"),
     };
+    QStringList sensitivePaths;
+    for (const QString &suffix : sensitiveSuffixes) {
+        sensitivePaths.append(home + suffix);
+        sensitivePaths.append(canonicalHome + suffix);
+    }
     for (const QString &sensitive : sensitivePaths) {
         if (clean == sensitive || clean.startsWith(sensitive + QLatin1Char('/'))
             || canonicalTarget == sensitive || canonicalTarget.startsWith(sensitive + QLatin1Char('/'))) {
@@ -379,6 +411,80 @@ QString SyncStore::resolveContainedPath(const QString &rootPath, const QString &
             return {};
     }
     return candidate;
+}
+
+int SyncStore::openContainedReadOnly(const QString &rootPath, const QString &relativePath, QString *error) {
+    if (rootPath.isEmpty() || !isSafeRelativePath(relativePath)) {
+        if (error)
+            *error = QStringLiteral("Rejected unsafe path.");
+        return -1;
+    }
+
+    const QByteArray rootUtf8 = QDir::cleanPath(rootPath).toUtf8();
+    int dirFd = ::open(rootUtf8.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirFd < 0) {
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(errno));
+        return -1;
+    }
+
+    const QStringList parts = relativePath.split(QLatin1Char('/'));
+    for (int i = 0; i + 1 < parts.size(); ++i) {
+        const QByteArray seg = parts.at(i).toUtf8();
+        const int nextFd = ::openat(dirFd, seg.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        ::close(dirFd);
+        if (nextFd < 0) {
+            if (error)
+                *error = QString::fromLocal8Bit(std::strerror(errno));
+            return -1;
+        }
+        dirFd = nextFd;
+    }
+
+    const QByteArray leaf = parts.last().toUtf8();
+    const int fileFd = ::openat(dirFd, leaf.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    ::close(dirFd);
+    if (fileFd < 0) {
+        if (error)
+            *error = QString::fromLocal8Bit(std::strerror(errno));
+        return -1;
+    }
+
+    struct stat st{};
+    if (::fstat(fileFd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fileFd);
+        if (error)
+            *error = QStringLiteral("Target is not a regular file.");
+        return -1;
+    }
+    return fileFd;
+}
+
+QString SyncStore::sha256ContainedFile(const QString &rootPath, const QString &relativePath, qint64 *sizeOut) {
+    const int fd = openContainedReadOnly(rootPath, relativePath);
+    if (fd < 0)
+        return {};
+
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    char buf[64 * 1024];
+    qint64 total = 0;
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            ::close(fd);
+            return {};
+        }
+        if (n == 0)
+            break;
+        hash.addData(QByteArrayView(buf, n));
+        total += n;
+    }
+    ::close(fd);
+    if (sizeOut)
+        *sizeOut = total;
+    return QString::fromLatin1(hash.result().toHex()).toLower();
 }
 
 bool SyncStore::writeJsonAtomically(const QString &path, const QByteArray &data, QString *error) const {
@@ -455,8 +561,23 @@ bool SyncStore::saveConfig(const ServerConfig &server, const QList<SyncTask> &ta
     return writeJsonAtomically(path, QJsonDocument(root).toJson(QJsonDocument::Indented), error);
 }
 
-SyncManifest SyncStore::loadManifest(const QString &taskId) const {
+std::unique_ptr<QLockFile> SyncStore::lockTask(const QString &taskId, int timeoutMs) const {
+    if (!isSafeTaskId(taskId))
+        return {};
+    const QString stateDir = QDir(m_configDir).filePath(QStringLiteral("state"));
+    if (!ensurePrivateDir(stateDir))
+        return {};
+    auto lock = std::make_unique<QLockFile>(QDir(stateDir).filePath(QStringLiteral("%1.lock").arg(taskId)));
+    lock->setStaleLockTime(30000);
+    if (!lock->tryLock(timeoutMs))
+        return {};
+    return lock;
+}
+
+SyncManifest SyncStore::loadManifest(const QString &taskId, ManifestBinding *bindingOut) const {
     SyncManifest manifest;
+    if (bindingOut)
+        *bindingOut = ManifestBinding{};
     if (!isSafeTaskId(taskId))
         return manifest;
     const QString path = QDir(m_configDir).filePath(QStringLiteral("state/%1.json").arg(taskId));
@@ -464,7 +585,11 @@ SyncManifest SyncStore::loadManifest(const QString &taskId) const {
     if (!file.open(QIODevice::ReadOnly))
         return manifest;
 
-    const QJsonObject entries = QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("entries")).toObject();
+    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+    if (bindingOut && root.contains(QStringLiteral("binding")))
+        *bindingOut = ManifestBinding::fromJson(root.value(QStringLiteral("binding")).toObject());
+
+    const QJsonObject entries = root.value(QStringLiteral("entries")).toObject();
     for (auto it = entries.begin(); it != entries.end(); ++it) {
         if (isSafeRelativePath(it.key()))
             manifest.insert(it.key(), SyncEntry::fromJson(it.key(), it.value().toObject()));
@@ -472,7 +597,8 @@ SyncManifest SyncStore::loadManifest(const QString &taskId) const {
     return manifest;
 }
 
-bool SyncStore::saveManifest(const QString &taskId, const SyncManifest &manifest, QString *error) const {
+bool SyncStore::saveManifest(const QString &taskId, const SyncManifest &manifest,
+                             const ManifestBinding &binding, QString *error) const {
     if (!isSafeTaskId(taskId)) {
         if (error)
             *error = QStringLiteral("Invalid task identifier.");
@@ -484,10 +610,13 @@ bool SyncStore::saveManifest(const QString &taskId, const SyncManifest &manifest
             entries.insert(it.key(), it.value().toJson());
     }
 
-    const QJsonObject root{
-        {QStringLiteral("version"), 1},
+    QJsonObject root{
+        {QStringLiteral("version"), 2},
         {QStringLiteral("entries"), entries},
     };
+    if (!binding.isEmpty())
+        root.insert(QStringLiteral("binding"), binding.toJson());
+
     const QString path = QDir(m_configDir).filePath(QStringLiteral("state/%1.json").arg(taskId));
     return writeJsonAtomically(path, QJsonDocument(root).toJson(QJsonDocument::Compact), error);
 }
@@ -496,6 +625,16 @@ void SyncStore::removeManifest(const QString &taskId) const {
     if (!isSafeTaskId(taskId))
         return;
     QFile::remove(QDir(m_configDir).filePath(QStringLiteral("state/%1.json").arg(taskId)));
+    QFile::remove(QDir(m_configDir).filePath(QStringLiteral("state/%1.lock").arg(taskId)));
+}
+
+void SyncStore::removeTaskCache(const QString &taskId) const {
+    const QString cache = cacheDirForTask(taskId);
+    if (cache.isEmpty())
+        return;
+    QDir dir(cache);
+    if (dir.exists())
+        dir.removeRecursively();
 }
 
 QList<ActivityEvent> SyncStore::loadActivity(int maxCount) const {

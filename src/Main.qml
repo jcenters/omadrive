@@ -144,8 +144,12 @@ ApplicationWindow {
             }
         }
         function onConnectFinished(ok) {
-            if (ok && connectDialog.opened)
-                connectDialog.close()
+            if (ok) {
+                passField.text = ""
+                otpField.text = ""
+                if (connectDialog.opened)
+                    connectDialog.close()
+            }
         }
     }
 
@@ -230,6 +234,7 @@ ApplicationWindow {
 
                             Label {
                                 Layout.fillWidth: true
+                                textFormat: Text.PlainText
                                 text: backend.configured ? backend.serverHost : qsTr("Not connected")
                                 font.pixelSize: 12
                                 color: win.mutedColor
@@ -340,6 +345,7 @@ ApplicationWindow {
 
                                         Label {
                                             Layout.fillWidth: true
+                                            textFormat: Text.PlainText
                                             text: modelData.name
                                             font.bold: true
                                             elide: Text.ElideRight
@@ -364,6 +370,7 @@ ApplicationWindow {
 
                                     Label {
                                         Layout.fillWidth: true
+                                        textFormat: Text.PlainText
                                         text: win.directionArrow(modelData.direction) + " " + modelData.remotePath
                                         font.pixelSize: 11
                                         color: win.mutedColor
@@ -467,6 +474,7 @@ ApplicationWindow {
 
                         Label {
                             Layout.fillWidth: true
+                            textFormat: Text.PlainText
                             text: backend.errorMessage.length > 0 ? backend.errorMessage : backend.notice
                             color: backend.errorMessage.length > 0 ? win.errColor : theme.foreground
                             wrapMode: Text.Wrap
@@ -609,6 +617,7 @@ ApplicationWindow {
 
                                         Label {
                                             objectName: "detailTaskName"
+                                            textFormat: Text.PlainText
                                             text: backend.selectedTask.name || ""
                                             font.pixelSize: 24
                                             font.bold: true
@@ -635,6 +644,7 @@ ApplicationWindow {
 
                                     Label {
                                         Layout.fillWidth: true
+                                        textFormat: Text.PlainText
                                         text: (backend.selectedTask.localPath || "") + "  " + win.directionArrow(backend.selectedTask.direction) + "  " + (backend.selectedTask.remotePath || "")
                                         font.pixelSize: 12
                                         color: win.mutedColor
@@ -831,6 +841,7 @@ ApplicationWindow {
 
                                 Label {
                                     Layout.fillWidth: true
+                                    textFormat: Text.PlainText
                                     text: backend.currentFile.length > 0 ? backend.currentFile : qsTr("Checking changes on NAS…")
                                     font.pixelSize: 11
                                     color: win.mutedColor
@@ -924,6 +935,7 @@ ApplicationWindow {
 
                                                     Label {
                                                         Layout.fillWidth: true
+                                                        textFormat: Text.PlainText
                                                         text: modelData.name
                                                         font.bold: true
                                                         elide: Text.ElideRight
@@ -931,6 +943,7 @@ ApplicationWindow {
                                                     Label {
                                                         Layout.fillWidth: true
                                                         visible: modelData.folder.length > 0
+                                                        textFormat: Text.PlainText
                                                         text: modelData.folder
                                                         font.pixelSize: 11
                                                         color: win.mutedColor
@@ -1033,12 +1046,14 @@ ApplicationWindow {
 
                                                     Label {
                                                         Layout.fillWidth: true
+                                                        textFormat: Text.PlainText
                                                         text: modelData.relativePath
                                                         elide: Text.ElideMiddle
                                                     }
                                                     Label {
                                                         Layout.fillWidth: true
                                                         visible: modelData.detail.length > 0
+                                                        textFormat: Text.PlainText
                                                         text: modelData.detail
                                                         font.pixelSize: 11
                                                         color: modelData.isError ? win.errColor : win.mutedColor
@@ -1097,7 +1112,13 @@ ApplicationWindow {
             passField.text = ""
             otpField.text = ""
             tlsCheck.checked = backend.verifyTls
+            backend.clearPendingCert()
             hostField.forceActiveFocus()
+        }
+        onClosed: {
+            passField.text = ""
+            otpField.text = ""
+            backend.clearPendingCert()
         }
 
         ColumnLayout {
@@ -1146,11 +1167,48 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
-                visible: !tlsCheck.checked
-                text: qsTr("Self-signed certificates are pinned by SHA-256 fingerprint on first connect.")
-                font.pixelSize: 12
+                visible: !tlsCheck.checked && backend.pendingCertFingerprint.length === 0
+                textFormat: Text.PlainText
+                text: backend.pinnedCertFingerprint.length > 0
+                    ? qsTr("Pinned SHA-256: %1").arg(backend.pinnedCertFingerprint)
+                    : qsTr("Self-signed certificates require SHA-256 fingerprint confirmation before sending your password.")
+                font.pixelSize: 11
                 color: win.mutedColor
                 wrapMode: Text.Wrap
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                visible: backend.pendingCertFingerprint.length > 0
+                implicitHeight: pendingCertCol.implicitHeight + 16
+                radius: Math.min(4, theme.radius)
+                color: Qt.alpha(win.warnColor, 0.14)
+                border.color: win.warnColor
+
+                ColumnLayout {
+                    id: pendingCertCol
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    spacing: 4
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Verify NAS certificate SHA-256 fingerprint:")
+                        font.pixelSize: 12
+                        font.bold: true
+                        color: win.warnColor
+                        wrapMode: Text.Wrap
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
+                        text: backend.pendingCertFingerprint
+                        font.pixelSize: 11
+                        font.family: "monospace"
+                        wrapMode: Text.WrapAnywhere
+                    }
+                }
             }
 
             Label {
@@ -1165,6 +1223,7 @@ ApplicationWindow {
             Label {
                 Layout.fillWidth: true
                 visible: backend.connectionError.length > 0
+                textFormat: Text.PlainText
                 text: backend.connectionError
                 color: win.errColor
                 wrapMode: Text.Wrap
@@ -1199,9 +1258,12 @@ ApplicationWindow {
                     objectName: "connectSubmitButton"
                     highlighted: true
                     enabled: !backend.connecting
-                    text: backend.connecting ? qsTr("Connecting…") : qsTr("Connect")
+                    text: backend.connecting
+                        ? qsTr("Connecting…")
+                        : (backend.pendingCertFingerprint.length > 0 ? qsTr("Trust & Connect") : qsTr("Connect"))
                     Material.roundedScale: theme.radius
-                    onClicked: backend.connectNas(hostField.text, userField.text, passField.text, otpField.text, tlsCheck.checked)
+                    onClicked: backend.connectNas(hostField.text, userField.text, passField.text, otpField.text,
+                                                  tlsCheck.checked, backend.pendingCertFingerprint.length > 0)
                     contentItem: Label {
                         text: connectSubmitButton.text
                         font: connectSubmitButton.font
@@ -1314,6 +1376,7 @@ ApplicationWindow {
 
                         Label {
                             Layout.fillWidth: true
+                            textFormat: Text.PlainText
                             text: backend.remoteBrowsePath
                             font.pixelSize: 12
                             elide: Text.ElideMiddle
@@ -1345,6 +1408,7 @@ ApplicationWindow {
                                 anchors.fill: parent
                                 anchors.leftMargin: 8
                                 verticalAlignment: Text.AlignVCenter
+                                textFormat: Text.PlainText
                                 text: modelData.name
                                 elide: Text.ElideRight
                             }
@@ -1530,6 +1594,7 @@ ApplicationWindow {
 
             Label {
                 Layout.fillWidth: true
+                textFormat: Text.PlainText
                 text: qsTr("Stop syncing \"%1\"? Files on your computer and Synology NAS will not be deleted.").arg(backend.selectedTask.name || "")
                 wrapMode: Text.Wrap
             }

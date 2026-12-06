@@ -199,44 +199,107 @@ void Backend::connectStoredCredentials(std::function<void(bool ok, const QString
     });
 }
 
+QString Backend::pendingCertFingerprint() const {
+    return m_pendingCertSha256.isEmpty() ? QString() : SynologyClient::formatFingerprint(m_pendingCertSha256);
+}
+
+QString Backend::pinnedCertFingerprint() const {
+    return m_server.pinnedCertSha256.isEmpty() ? QString() : SynologyClient::formatFingerprint(m_server.pinnedCertSha256);
+}
+
+void Backend::clearPendingCert() {
+    if (m_pendingCertSha256.isEmpty() && m_pendingCertHost.isEmpty())
+        return;
+    m_pendingCertSha256.clear();
+    m_pendingCertHost.clear();
+    emit connectionChanged();
+}
+
 void Backend::connectNas(const QString &host, const QString &username, const QString &password,
-                         const QString &otpCode, bool verifyTls) {
+                         const QString &otpCode, bool verifyTls, bool trustPendingCert) {
     const QString normHost = SynologyClient::normalizeHost(host);
     const QString user = username.trimmed();
+    if (normHost.isEmpty()) {
+        m_connectionError = tr("Enter a valid https:// or http:// NAS address.");
+        emit connectionChanged();
+        emit connectFinished(false);
+        return;
+    }
 
     m_connecting = true;
     m_connectionError.clear();
     m_otpRequired = false;
+    if (!trustPendingCert || normHost != m_pendingCertHost) {
+        m_pendingCertSha256.clear();
+        m_pendingCertHost.clear();
+    }
     emit connectionChanged();
 
-    auto doLogin = [this, normHost, user, otpCode, verifyTls](const QString &pw) {
-        // Keep existing TLS pin when reconnecting to the same host with verifyTls off;
-        // reset pin when switching hosts or re-enabling full CA verification.
-        const QString existingPin = (!verifyTls && normHost == m_server.host) ? m_server.pinnedCertSha256 : QString();
-        m_client->configure(normHost, user, pw, verifyTls, existingPin);
-        m_client->connectServer(otpCode, [this, normHost, user, pw, verifyTls](bool ok, bool otpReq, const QString &err) {
+    auto doLogin = [this, normHost, user, otpCode, verifyTls, trustPendingCert](QString pw) {
+        QString effectivePin;
+        if (!verifyTls) {
+            if (trustPendingCert && normHost == m_pendingCertHost && !m_pendingCertSha256.isEmpty())
+                effectivePin = m_pendingCertSha256;
+            else if (normHost == SynologyClient::normalizeHost(m_server.host))
+                effectivePin = m_server.pinnedCertSha256;
+        }
+
+        m_client->configure(normHost, user, pw, verifyTls, effectivePin);
+        m_client->connectServer(otpCode, [this, normHost, user, pw, verifyTls, effectivePin](bool ok, bool otpReq, const QString &err) mutable {
             m_connecting = false;
             m_otpRequired = otpReq;
             if (!ok) {
+                const QString pending = m_client->pendingCertSha256();
+                if (!pending.isEmpty()) {
+                    m_pendingCertSha256 = pending;
+                    m_pendingCertHost = normHost;
+                }
+                pw.fill(QChar('\0'));
                 m_connectionError = err;
                 emit connectionChanged();
                 emit connectFinished(false);
                 return;
             }
 
+            const QString prevHost = SynologyClient::normalizeHost(m_server.host);
+            const bool identityChanged = !m_server.host.isEmpty()
+                && (prevHost != normHost || m_server.username != user);
+
             m_server.host = normHost;
             m_server.username = user;
             m_server.verifyTls = verifyTls;
-            m_server.pinnedCertSha256 = verifyTls ? QString() : m_client->pinnedCertSha256();
+            m_server.pinnedCertSha256 = verifyTls ? QString() : (!effectivePin.isEmpty() ? effectivePin : m_client->pinnedCertSha256());
+            m_pendingCertSha256.clear();
+            m_pendingCertHost.clear();
+
+            if (identityChanged && !m_tasks.isEmpty()) {
+                // Changing NAS or DSM account must never apply old baselines to
+                // the new server: pause existing tasks and clear stale history.
+                m_mount->unmountAll();
+                m_syncQueue.clear();
+                for (SyncTask &t : m_tasks) {
+                    m_store.removeManifest(t.id);
+                    m_store.removeTaskCache(t.id);
+                    t.paused = true;
+                    t.lastStatus = QStringLiteral("paused");
+                }
+                m_engine->watchTasks(m_tasks);
+                rebuildTasksVariant();
+                rebuildSelectedFiles();
+            }
+
             saveState();
 
             m_credentials->savePassword(normHost, user, pw, [this](bool saved, const QString &saveErr) {
                 if (!saved && !saveErr.isEmpty())
                     setError(saveErr);
             });
+            pw.fill(QChar('\0'));
             m_connectionError.clear();
             emit connectionChanged();
-            setNotice(tr("Connected to %1").arg(normHost));
+            setNotice(identityChanged
+                          ? tr("Connected to %1. Existing sync folders were paused with a fresh baseline.").arg(normHost)
+                          : tr("Connected to %1").arg(normHost));
             reconcileMounts();
             updateRemoteTimer();
             emit connectFinished(true);
@@ -300,6 +363,10 @@ void Backend::addOrUpdateTask(const QString &id, const QString &name, const QStr
 
     const int existing = id.isEmpty() ? -1 : findTaskIndex(id);
     SyncTask task = existing >= 0 ? m_tasks.at(existing) : SyncTask{};
+    const bool endpointsChanged = existing >= 0
+        && (QDir::cleanPath(task.localPath) != cleanLocal
+            || normalizeRemotePath(task.remotePath) != cleanRemote
+            || task.mountOnDemand != (smartSync && mountOnDemand));
     if (task.id.isEmpty())
         task.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     task.name = name.trimmed().isEmpty() ? QFileInfo(cleanLocal).fileName() : name.trimmed();
@@ -314,6 +381,17 @@ void Backend::addOrUpdateTask(const QString &id, const QString &name, const QStr
     task.offloadAfterDays = qMax(0, offloadAfterDays);
     task.cacheQuotaMB = qMax(0, cacheQuotaMB);
     task.ignorePatterns = ignores;
+
+    if (endpointsChanged) {
+        // Relinking a task to a different local/remote path must start with a
+        // clean baseline so prior deletions/uploads cannot leak across folders.
+        m_mount->unmountTask(task.id);
+        m_syncQueue.removeAll(task.id);
+        m_store.removeManifest(task.id);
+        m_store.removeTaskCache(task.id);
+        task.lastStatus = QStringLiteral("idle");
+        task.lastError.clear();
+    }
 
     if (existing >= 0) {
         m_tasks[existing] = task;

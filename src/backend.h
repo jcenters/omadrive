@@ -29,6 +29,8 @@ class Backend : public QObject {
     Q_PROPERTY(int remoteCheckSeconds READ remoteCheckSeconds NOTIFY connectionChanged)
     Q_PROPERTY(bool otpRequired READ otpRequired NOTIFY connectionChanged)
     Q_PROPERTY(QString connectionError READ connectionError NOTIFY connectionChanged)
+    Q_PROPERTY(QString pendingCertFingerprint READ pendingCertFingerprint NOTIFY connectionChanged)
+    Q_PROPERTY(QString pinnedCertFingerprint READ pinnedCertFingerprint NOTIFY connectionChanged)
 
     Q_PROPERTY(bool syncing READ syncing NOTIFY syncStateChanged)
     Q_PROPERTY(bool allPaused READ allPaused NOTIFY tasksChanged)
@@ -75,6 +77,8 @@ public:
     int remoteCheckSeconds() const { return m_server.remoteCheckSeconds; }
     bool otpRequired() const { return m_otpRequired; }
     QString connectionError() const { return m_connectionError; }
+    QString pendingCertFingerprint() const;
+    QString pinnedCertFingerprint() const;
 
     bool syncing() const { return m_engine->isSyncing(); }
     bool allPaused() const;
@@ -118,7 +122,8 @@ public:
     void connectStoredCredentials(std::function<void(bool ok, const QString &error)> callback = {});
 
     Q_INVOKABLE void connectNas(const QString &host, const QString &username, const QString &password,
-                                const QString &otpCode, bool verifyTls);
+                                const QString &otpCode, bool verifyTls, bool trustPendingCert = false);
+    Q_INVOKABLE void clearPendingCert();
     Q_INVOKABLE void disconnectNas();
     Q_INVOKABLE void addOrUpdateTask(const QString &id, const QString &name, const QString &localPath,
                                      const QString &remotePath, const QString &direction,
@@ -194,6 +199,8 @@ private:
     bool m_connecting = false;
     bool m_otpRequired = false;
     QString m_connectionError;
+    QString m_pendingCertSha256;
+    QString m_pendingCertHost;
 
     QString m_remoteBrowsePath = QStringLiteral("/");
     QVariantList m_remoteBrowseItems;

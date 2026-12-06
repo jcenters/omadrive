@@ -31,8 +31,14 @@ bool ServiceManager::writeUnitFile(QString *error) const {
         bin = QCoreApplication::applicationFilePath();
     if (bin.isEmpty())
         bin = QStringLiteral("omadrive");
+    if (bin.contains(QLatin1Char('\n')) || bin.contains(QLatin1Char('\r')) || bin.contains(QChar('\0'))) {
+        if (error)
+            *error = tr("Invalid executable path for background service.");
+        return false;
+    }
     bin.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
     bin.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    bin.replace(QLatin1Char('%'), QStringLiteral("%%"));
 
     const QByteArray unit = QStringLiteral(
         "[Unit]\n"

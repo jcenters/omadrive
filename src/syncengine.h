@@ -33,6 +33,7 @@ struct SyncAction {
 
     Kind kind = Kind::AdoptExisting;
     QString relativePath;
+    bool isDir = false;
     qint64 size = 0;
     qint64 localMtime = 0;
     qint64 remoteMtime = 0;
@@ -60,7 +61,8 @@ public:
     static QList<SyncAction> plan(const SyncTask &task, const SyncManifest &baseline,
                                   const SyncManifest &local, const SyncManifest &remote);
     static QStringList planOffloads(const SyncTask &task, const SyncManifest &manifest,
-                                    const SyncManifest &local, qint64 nowEpochSecs);
+                                    const SyncManifest &local, qint64 nowEpochSecs,
+                                    const QString &rootPath = {});
     static QString conflictCopyName(const QString &relativePath, const QDateTime &when);
 
     bool isSyncing() const { return m_syncing; }
@@ -92,9 +94,12 @@ signals:
     void activityLogged(const ActivityEvent &event);
 
 private:
-    void executeActions(const SyncTask &task, const QList<SyncAction> &actions, int index,
+    ManifestBinding bindingForTask(const SyncTask &task) const;
+    void executeActions(const SyncTask &task, const ManifestBinding &binding,
+                        const QList<SyncAction> &actions, int index,
                         SyncManifest manifest, SyncSummary summary,
                         std::shared_ptr<QEventLoopLocker> locker,
+                        std::shared_ptr<QLockFile> taskLock,
                         std::function<void(bool ok, const SyncSummary &summary, const QString &error)> callback);
     void logEvent(const SyncTask &task, const QString &action, const QString &relativePath,
                   qint64 size, const QString &detail = {}, bool isError = false);

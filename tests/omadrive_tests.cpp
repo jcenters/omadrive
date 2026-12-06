@@ -1,3 +1,4 @@
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -18,6 +19,7 @@
 #include <QTemporaryDir>
 #include <QUrlQuery>
 #include <QtTest>
+#include <unistd.h>
 
 #include "backend.h"
 #include "credentials.h"
@@ -282,31 +284,41 @@ public:
             cb(true, {});
     }
 
-    void uploadFile(const QString &localPath, const QString &remotePath, qint64 localMtimeSecs,
-                    std::function<void(bool, qint64, const QString &)> cb) override {
-        QFile f(localPath);
-        if (!f.open(QIODevice::ReadOnly)) {
+    void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
+                    qint64 localMtimeSecs, std::function<void(const UploadResult &)> cb) override {
+        QString err;
+        const int fd = SyncStore::openContainedReadOnly(localRootPath, relativePath, &err);
+        if (fd < 0) {
             if (cb)
-                cb(false, 0, f.errorString());
+                cb({false, 0, 0, {}, err});
             return;
         }
+        QFile f;
+        if (!f.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+            if (cb)
+                cb({false, 0, 0, {}, f.errorString()});
+            return;
+        }
+        const QByteArray bytes = f.readAll();
+        const QString sha = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()).toLower();
         const qint64 mtime = localMtimeSecs > 0 ? localMtimeSecs : QDateTime::currentSecsSinceEpoch();
-        files.insert(normalizeRemotePath(remotePath), {false, f.readAll(), mtime});
+        files.insert(normalizeRemotePath(remotePath), {false, bytes, mtime});
         if (cb)
-            cb(true, mtime, {});
+            cb({true, mtime, bytes.size(), sha, {}});
     }
 
     void downloadFile(const QString &remotePath, const QString &localPath, qint64 remoteMtimeSecs,
-                      std::function<void(bool, const QString &)> cb) override {
+                      std::function<void(const DownloadResult &)> cb) override {
         const QString norm = normalizeRemotePath(remotePath);
         if (!files.contains(norm)) {
             if (cb)
-                cb(false, QStringLiteral("Missing remote file"));
+                cb({false, 0, {}, QStringLiteral("Missing remote file")});
             return;
         }
-        if (!write(localPath, files.value(norm).content)) {
+        const QByteArray bytes = files.value(norm).content;
+        if (!write(localPath, bytes)) {
             if (cb)
-                cb(false, QStringLiteral("Write failed"));
+                cb({false, 0, {}, QStringLiteral("Write failed")});
             return;
         }
         if (remoteMtimeSecs > 0) {
@@ -316,18 +328,24 @@ public:
                 f.close();
             }
         }
+        const QString sha = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()).toLower();
         if (cb)
-            cb(true, {});
+            cb({true, bytes.size(), sha, {}});
     }
 
-    void deletePath(const QString &remotePath, std::function<void(bool, const QString &)> cb) override {
+    void deletePath(const QString &remotePath, bool isDir, std::function<void(bool, const QString &)> cb) override {
         const QString norm = normalizeRemotePath(remotePath);
-        files.remove(norm);
-        const QString prefix = norm + QLatin1Char('/');
-        for (const QString &key : files.keys()) {
-            if (key.startsWith(prefix))
-                files.remove(key);
+        if (isDir) {
+            const QString prefix = norm + QLatin1Char('/');
+            for (const QString &key : files.keys()) {
+                if (key.startsWith(prefix)) {
+                    if (cb)
+                        cb(true, {});
+                    return;
+                }
+            }
         }
+        files.remove(norm);
         if (cb)
             cb(true, {});
     }
@@ -367,6 +385,8 @@ public:
     bool injectJsonDownloadError = false;
     bool injectRedirect = false;
     bool injectDirectoryCycle = false;
+    bool injectIncompletePage = false;
+    bool lastDeleteRecursive = true;
     QHash<QString, QByteArray> storedFiles{
         {QStringLiteral("/home/Drive/hello.txt"), "hello from nas"},
     };
@@ -470,7 +490,10 @@ private:
             }
             const QJsonObject resp{
                 {QStringLiteral("success"), true},
-                {QStringLiteral("data"), QJsonObject{{QStringLiteral("total"), files.size()}, {QStringLiteral("files"), files}}},
+                {QStringLiteral("data"), QJsonObject{
+                    {QStringLiteral("total"), injectIncompletePage ? 10 : files.size()},
+                    {QStringLiteral("files"), injectIncompletePage ? QJsonArray{} : files},
+                }},
             };
             sendResponse(sock, QJsonDocument(resp).toJson());
             return;
@@ -500,6 +523,7 @@ private:
         }
 
         if (api == QLatin1String("SYNO.FileStation.Delete")) {
+            lastDeleteRecursive = (q.queryItemValue(QStringLiteral("recursive"), QUrl::FullyDecoded) == QLatin1String("true"));
             deletedPaths.append(q.queryItemValue(QStringLiteral("path"), QUrl::FullyDecoded));
             sendResponse(sock, R"({"success":true})");
             return;
@@ -550,9 +574,9 @@ private slots:
         QCOMPARE(loadedTasks.first().cacheQuotaMB, 512);
 
         SyncManifest manifest;
-        manifest.insert("a.pdf", {"a.pdf", false, 1000, 0, 100, HydrationState::Online, 0});
-        manifest.insert("b.pdf", {"b.pdf", false, 400, 100, 100, HydrationState::Hydrated, 100});
-        manifest.insert("c.pdf", {"c.pdf", false, 600, 100, 100, HydrationState::Pinned, 100});
+        manifest.insert("a.pdf", {"a.pdf", false, 1000, 0, 100, HydrationState::Online, 0, {}});
+        manifest.insert("b.pdf", {"b.pdf", false, 400, 100, 100, HydrationState::Hydrated, 100, {}});
+        manifest.insert("c.pdf", {"c.pdf", false, 600, 100, 100, HydrationState::Pinned, 100, {}});
         QVERIFY(store.saveManifest("t1", manifest));
 
         const SyncManifest loaded = store.loadManifest("t1");
@@ -580,22 +604,22 @@ private slots:
 
         SyncManifest baseline;
         // Already online-only on NAS: absent locally MUST NOT delete remote.
-        baseline.insert("cloud-old.mov", {"cloud-old.mov", false, 5000, 0, 100, HydrationState::Online, 0});
+        baseline.insert("cloud-old.mov", {"cloud-old.mov", false, 5000, 0, 100, HydrationState::Online, 0, {}});
         // Online-only whose remote size changed: update metadata, do not download.
-        baseline.insert("cloud-updated.mov", {"cloud-updated.mov", false, 5000, 0, 100, HydrationState::Online, 0});
+        baseline.insert("cloud-updated.mov", {"cloud-updated.mov", false, 5000, 0, 100, HydrationState::Online, 0, {}});
         // Online-only deleted remotely: forget from baseline.
-        baseline.insert("cloud-gone.mov", {"cloud-gone.mov", false, 5000, 0, 100, HydrationState::Online, 0});
+        baseline.insert("cloud-gone.mov", {"cloud-gone.mov", false, 5000, 0, 100, HydrationState::Online, 0, {}});
         // Hydrated file deleted locally: delete remote.
-        baseline.insert("local-del.txt", {"local-del.txt", false, 10, 100, 100, HydrationState::Hydrated, 100});
+        baseline.insert("local-del.txt", {"local-del.txt", false, 10, 100, 100, HydrationState::Hydrated, 100, {}});
 
         SyncManifest local;
-        local.insert("new-local.txt", {"new-local.txt", false, 20, 200, 0, HydrationState::Hydrated, 200});
+        local.insert("new-local.txt", {"new-local.txt", false, 20, 200, 0, HydrationState::Hydrated, 200, {}});
 
         SyncManifest remote;
-        remote.insert("cloud-old.mov", {"cloud-old.mov", false, 5000, 0, 100, HydrationState::Online, 0});
-        remote.insert("cloud-updated.mov", {"cloud-updated.mov", false, 6000, 0, 250, HydrationState::Online, 0});
-        remote.insert("local-del.txt", {"local-del.txt", false, 10, 0, 100, HydrationState::Online, 0});
-        remote.insert("brand-new-nas.iso", {"brand-new-nas.iso", false, 9999, 0, 300, HydrationState::Online, 0});
+        remote.insert("cloud-old.mov", {"cloud-old.mov", false, 5000, 0, 100, HydrationState::Online, 0, {}});
+        remote.insert("cloud-updated.mov", {"cloud-updated.mov", false, 6000, 0, 250, HydrationState::Online, 0, {}});
+        remote.insert("local-del.txt", {"local-del.txt", false, 10, 0, 100, HydrationState::Online, 0, {}});
+        remote.insert("brand-new-nas.iso", {"brand-new-nas.iso", false, 9999, 0, 300, HydrationState::Online, 0, {}});
 
         const QList<SyncAction> actions = SyncEngine::plan(task, baseline, local, remote);
         QHash<QString, SyncAction::Kind> byPath;
@@ -623,15 +647,15 @@ private slots:
 
         SyncManifest manifest;
         // Clean, old -> evicted by age.
-        manifest.insert("old.bin", {"old.bin", false, 200000, 100, 100, HydrationState::Hydrated, oldAccess});
+        manifest.insert("old.bin", {"old.bin", false, 200000, 100, 100, HydrationState::Hydrated, oldAccess, {}});
         // Pinned, old -> NEVER evicted.
-        manifest.insert("pinned.bin", {"pinned.bin", false, 600000, 100, 100, HydrationState::Pinned, oldAccess});
+        manifest.insert("pinned.bin", {"pinned.bin", false, 600000, 100, 100, HydrationState::Pinned, oldAccess, {}});
         // Dirty (local modified), old -> NEVER evicted.
-        manifest.insert("dirty.bin", {"dirty.bin", false, 200000, 100, 100, HydrationState::Hydrated, oldAccess});
+        manifest.insert("dirty.bin", {"dirty.bin", false, 200000, 100, 100, HydrationState::Hydrated, oldAccess, {}});
         // Clean, medium age -> evicted by 1 MB quota (pinned 600k + dirty 200k + recent 500k + mid 500k > 1 MB).
-        manifest.insert("mid.bin", {"mid.bin", false, 500000, 100, 100, HydrationState::Hydrated, midAccess});
+        manifest.insert("mid.bin", {"mid.bin", false, 500000, 100, 100, HydrationState::Hydrated, midAccess, {}});
         // Clean, recent -> kept after mid is evicted (600k + 200k + 500k still > 1MB so recent may also evict if needed; let's size so recent stays!).
-        manifest.insert("recent.bin", {"recent.bin", false, 150000, 100, 100, HydrationState::Hydrated, recentAccess});
+        manifest.insert("recent.bin", {"recent.bin", false, 150000, 100, 100, HydrationState::Hydrated, recentAccess, {}});
 
         SyncManifest local = manifest;
         local["dirty.bin"].localMtime = 999; // Unuploaded local edit!
@@ -766,8 +790,10 @@ private slots:
 
         QTemporaryDir dir;
         done = false;
-        client.downloadFile("/home/Drive/hello.txt", dir.filePath("hello.txt"), 1700000100, [&](bool ok, const QString &err) {
-            QVERIFY2(ok, qPrintable(err));
+        client.downloadFile("/home/Drive/hello.txt", dir.filePath("hello.txt"), 1700000100, [&](const DownloadResult &res) {
+            QVERIFY2(res.ok, qPrintable(res.error));
+            QCOMPARE(res.size, 14);
+            QVERIFY(!res.sha256.isEmpty());
             done = true;
         });
         QTRY_VERIFY(done);
@@ -775,25 +801,28 @@ private slots:
         QVERIFY(dl.open(QIODevice::ReadOnly));
         QCOMPARE(dl.readAll(), QByteArray("hello from nas"));
 
-        // Upload file.
+        // Upload file via descriptor-anchored openat.
         QVERIFY(write(dir.filePath("up.txt"), "payload-up"));
         done = false;
-        client.uploadFile(dir.filePath("up.txt"), "/home/Drive/up.txt", 1700000200, [&](bool ok, qint64, const QString &err) {
-            QVERIFY2(ok, qPrintable(err));
+        client.uploadFile(dir.path(), "up.txt", "/home/Drive/up.txt", 1700000200, [&](const UploadResult &res) {
+            QVERIFY2(res.ok, qPrintable(res.error));
+            QCOMPARE(res.size, 10);
+            QVERIFY(!res.sha256.isEmpty());
             done = true;
         });
         QTRY_VERIFY(done);
         QCOMPARE(dsm.lastUploadedFile, QString("up.txt"));
         QVERIFY(dsm.lastUploadedBody.contains("payload-up"));
 
-        // Delete remote file.
+        // Delete remote file (must be non-recursive).
         done = false;
-        client.deletePath("/home/Drive/hello.txt", [&](bool ok, const QString &) {
+        client.deletePath("/home/Drive/hello.txt", false, [&](bool ok, const QString &) {
             QVERIFY(ok);
             done = true;
         });
         QTRY_VERIFY(done);
         QVERIFY(dsm.deletedPaths.contains("/home/Drive/hello.txt"));
+        QVERIFY(!dsm.lastDeleteRecursive);
         QVERIFY2(!dsm.sawSidInQuery, "Session ID must not be sent in URL query string");
         QVERIFY2(dsm.sawSessionCookie, "Session ID must be sent via Cookie header");
     }
@@ -819,8 +848,8 @@ private slots:
         task.smartSync = false;
         task.ignorePatterns = SyncTask::defaultIgnorePatterns();
         SyncManifest remote;
-        remote.insert("../.bashrc", {"../.bashrc", false, 50, 0, 100, HydrationState::Online, 0});
-        remote.insert("ok.txt", {"ok.txt", false, 10, 0, 100, HydrationState::Online, 0});
+        remote.insert("../.bashrc", {"../.bashrc", false, 50, 0, 100, HydrationState::Online, 0, {}});
+        remote.insert("ok.txt", {"ok.txt", false, 10, 0, 100, HydrationState::Online, 0, {}});
         const QList<SyncAction> actions = SyncEngine::plan(task, {}, {}, remote);
         QCOMPARE(actions.size(), 1);
         QCOMPARE(actions.first().relativePath, QString("ok.txt"));
@@ -879,8 +908,8 @@ private slots:
         dsm.injectJsonDownloadError = true;
         done = false;
         bool dlOk = true;
-        client.downloadFile("/home/Drive/hello.txt", target, 0, [&](bool ok, const QString &) {
-            dlOk = ok;
+        client.downloadFile("/home/Drive/hello.txt", target, 0, [&](const DownloadResult &res) {
+            dlOk = res.ok;
             done = true;
         });
         QTRY_VERIFY(done);
@@ -894,8 +923,8 @@ private slots:
         dsm.injectRedirect = true;
         done = false;
         dlOk = true;
-        client.downloadFile("/home/Drive/hello.txt", dir.filePath("redir.txt"), 0, [&](bool ok, const QString &) {
-            dlOk = ok;
+        client.downloadFile("/home/Drive/hello.txt", dir.filePath("redir.txt"), 0, [&](const DownloadResult &res) {
+            dlOk = res.ok;
             done = true;
         });
         QTRY_VERIFY(done);
@@ -957,6 +986,280 @@ private slots:
         });
         QTRY_VERIFY(done);
         QVERIFY(!syncOk);
+    }
+
+    void securityFixesFromSecondOpinions() {
+        // 1. Strict one-way sync enforcement (never cross direction on edits/deletions/conflicts).
+        {
+            SyncTask dlTask;
+            dlTask.direction = SyncDirection::DownloadOnly;
+            dlTask.conflictPolicy = ConflictPolicy::PreferLocal;
+            dlTask.smartSync = false;
+            dlTask.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+            SyncManifest base, loc, rem;
+            base.insert("private.txt", {"private.txt", false, 10, 100, 100, HydrationState::Hydrated, 100, {}});
+            loc.insert("private.txt", {"private.txt", false, 12, 200, 0, HydrationState::Hydrated, 200, {}});
+            // Remote deleted while local modified: DownloadOnly MUST NOT upload.
+            const auto dlActions = SyncEngine::plan(dlTask, base, loc, rem);
+            for (const SyncAction &a : dlActions)
+                QVERIFY(a.kind != SyncAction::Kind::UploadFile && a.kind != SyncAction::Kind::DeleteRemote);
+
+            SyncTask ulTask = dlTask;
+            ulTask.direction = SyncDirection::UploadOnly;
+            ulTask.conflictPolicy = ConflictPolicy::PreferRemote;
+            SyncManifest loc2, rem2;
+            rem2.insert("private.txt", {"private.txt", false, 15, 0, 300, HydrationState::Online, 0, {}});
+            // Local deleted while remote modified: UploadOnly MUST NOT download.
+            const auto ulActions = SyncEngine::plan(ulTask, base, loc2, rem2);
+            for (const SyncAction &a : ulActions)
+                QVERIFY(a.kind != SyncAction::Kind::DownloadFile && a.kind != SyncAction::Kind::DeleteLocal);
+        }
+
+        // 2. Same-length edit within 2s is detected via SHA-256 and NEVER offloaded.
+        {
+            QTemporaryDir dir;
+            SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+            FakeRemoteClient client;
+            client.connected = true;
+            client.currentHost = "https://nas.local:5001";
+            client.currentUser = "alex";
+
+            SyncTask task;
+            task.id = "sha_task";
+            task.name = "SHA Test";
+            task.localPath = dir.filePath("local");
+            task.remotePath = "/home/Drive";
+            task.smartSync = true;
+            task.offloadAfterDays = 1;
+            task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+            QVERIFY(write(dir.filePath("local/secret.txt"), "AAAA"));
+            SyncEngine engine(&store, &client);
+            bool done = false;
+            engine.syncTask(task, false, [&](bool ok, const SyncSummary &, const QString &) {
+                QVERIFY(ok);
+                done = true;
+            });
+            QTRY_VERIFY(done);
+
+            // Overwrite with same length ("BBBB") keeping identical mtime!
+            const QDateTime origMtime = QFileInfo(dir.filePath("local/secret.txt")).lastModified();
+            QVERIFY(write(dir.filePath("local/secret.txt"), "BBBB"));
+            QFile f(dir.filePath("local/secret.txt"));
+            QVERIFY(f.open(QIODevice::ReadWrite));
+            f.setFileTime(origMtime, QFileDevice::FileModificationTime);
+            f.close();
+
+            QString err;
+            QVERIFY(!engine.offloadFile(task, "secret.txt", &err));
+            QVERIFY(QFile::exists(dir.filePath("local/secret.txt")));
+            QCOMPARE(engine.runAutoOffload(task, QDateTime::currentSecsSinceEpoch() + 10 * 86400), 0);
+            QVERIFY(QFile::exists(dir.filePath("local/secret.txt")));
+        }
+
+        // 3. Missing local root on established task aborts instead of deleting NAS files.
+        {
+            QTemporaryDir dir;
+            SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+            FakeRemoteClient client;
+            client.connected = true;
+            client.currentHost = "https://nas.local:5001";
+            client.currentUser = "alex";
+            client.files.insert("/home/Drive/keep.txt", {false, "important", 1700000100});
+
+            SyncTask task;
+            task.id = "unmounted";
+            task.localPath = dir.filePath("external_drive");
+            task.remotePath = "/home/Drive";
+            task.smartSync = false;
+            task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+            SyncManifest baseline;
+            baseline.insert("keep.txt", {"keep.txt", false, 9, 1700000100, 1700000100, HydrationState::Hydrated, 1700000100, {}});
+            QVERIFY(store.saveManifest(task.id, baseline, {"https://nas.local:5001", "alex", task.localPath, task.remotePath}));
+
+            SyncEngine engine(&store, &client);
+            bool syncOk = true;
+            bool done = false;
+            engine.syncTask(task, false, [&](bool ok, const SyncSummary &, const QString &) {
+                syncOk = ok;
+                done = true;
+            });
+            QTRY_VERIFY(done);
+            QVERIFY(!syncOk);
+            QVERIFY(client.files.contains("/home/Drive/keep.txt"));
+        }
+
+        // 4. Incomplete pagination page fails instead of returning partial snapshot.
+        {
+            MockDsmServer dsm;
+            QVERIFY(dsm.start());
+            dsm.injectIncompletePage = true;
+            SynologyClient client;
+            client.configure(dsm.url(), "alex", "secret", true);
+            bool done = false;
+            client.connectServer({}, [&](bool ok, bool, const QString &) { QVERIFY(ok); done = true; });
+            QTRY_VERIFY(done);
+
+            bool listOk = true;
+            done = false;
+            client.listFolder("/home/Drive", [&](bool ok, const QList<RemoteItem> &, const QString &) {
+                listOk = ok;
+                done = true;
+            });
+            QTRY_VERIFY(done);
+            QVERIFY(!listOk);
+        }
+
+        // 5. Deleting a synced directory preserves ignored local children (non-recursive rmdir).
+        {
+            QTemporaryDir dir;
+            SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+            FakeRemoteClient client;
+            client.connected = true;
+            client.currentHost = "https://nas.local:5001";
+            client.currentUser = "alex";
+
+            SyncTask task;
+            task.id = "dir_keep";
+            task.localPath = dir.filePath("local");
+            task.remotePath = "/home/Drive";
+            task.smartSync = false;
+            task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+            QVERIFY(write(dir.filePath("local/sub/ignored.tmp"), "keep-me"));
+            SyncManifest baseline;
+            baseline.insert("sub", {"sub", true, 0, 100, 100, HydrationState::Hydrated, 100, {}});
+            QVERIFY(store.saveManifest(task.id, baseline, {"https://nas.local:5001", "alex", task.localPath, task.remotePath}));
+
+            SyncEngine engine(&store, &client);
+            bool done = false;
+            engine.syncTask(task, false, [&](bool ok, const SyncSummary &, const QString &) {
+                QVERIFY(ok);
+                done = true;
+            });
+            QTRY_VERIFY(done);
+            QVERIFY(QFile::exists(dir.filePath("local/sub/ignored.tmp")));
+        }
+
+        // 6. Canonical normalizeHost rejects deceptive '@' / userinfo / paths / backslashes.
+        {
+            QVERIFY(SynologyClient::normalizeHost("https://nas.local:5001@evil.example/").isEmpty());
+            QVERIFY(SynologyClient::normalizeHost("https://nas.local:5001\\@evil.example").isEmpty());
+            QVERIFY(SynologyClient::normalizeHost("https://user:secret@nas.local:5001").isEmpty());
+            QVERIFY(SynologyClient::normalizeHost("https://nas.local:5001/extra").isEmpty());
+            QCOMPARE(SynologyClient::normalizeHost("https://NAS.Local:5001/"), QString("https://nas.local:5001"));
+
+            QVERIFY(SynologyClient::isAllowedPinnedSslError(QSslError::SelfSignedCertificate));
+            QVERIFY(SynologyClient::isAllowedPinnedSslError(QSslError::HostNameMismatch));
+            QVERIFY(!SynologyClient::isAllowedPinnedSslError(QSslError::CertificateRevoked));
+            QVERIFY(!SynologyClient::isAllowedPinnedSslError(QSslError::CertificateExpired));
+            QCOMPARE(SynologyClient::formatFingerprint("aabbcc"), QString("AA:BB:CC"));
+        }
+
+        // 7. Descriptor-anchored openContainedReadOnly rejects symlinks; expanded denylist works.
+        {
+            QTemporaryDir root, outside;
+            QVERIFY(write(outside.filePath("priv.key"), "key"));
+            QVERIFY(write(root.filePath("ok.txt"), "data"));
+            QVERIFY(QFile::link(outside.filePath("priv.key"), root.filePath("link.key")));
+            const int okFd = SyncStore::openContainedReadOnly(root.path(), "ok.txt");
+            QVERIFY(okFd >= 0);
+            ::close(okFd);
+            QCOMPARE(SyncStore::openContainedReadOnly(root.path(), "link.key"), -1);
+
+            QVERIFY(!SyncStore::isSafeLocalSyncRoot(QDir::homePath() + "/.aws"));
+            QVERIFY(!SyncStore::isSafeLocalSyncRoot(QDir::homePath() + "/.password-store"));
+            QVERIFY(!SyncStore::isSafeLocalSyncRoot(QDir::homePath() + "/.mozilla"));
+            QVERIFY(!SyncStore::isSafeLocalSyncRoot(QDir::homePath() + "/.kube"));
+            QVERIFY(!SyncStore::isSafeLocalSyncRoot(QDir::homePath() + "/.local/share/kwalletd"));
+        }
+
+        // 8. Large Smart Sync initial index (2,500 files) runs iteratively without stack overflow.
+        {
+            QTemporaryDir dir;
+            SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+            FakeRemoteClient client;
+            client.connected = true;
+            client.currentHost = "https://nas.local:5001";
+            client.currentUser = "alex";
+            for (int i = 0; i < 2500; ++i) {
+                client.files.insert(QStringLiteral("/home/Drive/f_%1.bin").arg(i), {false, "x", 1700000100});
+            }
+
+            SyncTask task;
+            task.id = "big_smart";
+            task.localPath = dir.filePath("local");
+            task.remotePath = "/home/Drive";
+            task.smartSync = true;
+            task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+            SyncEngine engine(&store, &client);
+            bool done = false;
+            SyncSummary sum;
+            engine.syncTask(task, false, [&](bool ok, const SyncSummary &s, const QString &) {
+                QVERIFY(ok);
+                sum = s;
+                done = true;
+            });
+            QTRY_VERIFY(done);
+            QCOMPARE(sum.trackedOnline, 2500);
+        }
+
+        // 9. Changing NAS account pauses existing tasks & clears stale manifests; relink clears manifest.
+        {
+            QTemporaryDir dir;
+            auto *client = new FakeRemoteClient();
+            auto *creds = new MemoryCredentialStore();
+            auto *picker = new FakeFilePicker();
+            auto *svc = new ServiceManager(dir.filePath("systemd"), fakeSystemctl(dir.path()), "/usr/bin/omadrive");
+            Backend backend(dir.filePath("cfg"), dir.filePath("cache"), client, creds, picker, svc, false);
+            client->setParent(&backend);
+            creds->setParent(&backend);
+            picker->setParent(&backend);
+            svc->setParent(&backend);
+
+            backend.connectNas("https://nas1.local:5001", "alex", "pw", "", true);
+            QTRY_VERIFY(backend.connected());
+            backend.addOrUpdateTask("", "Docs", dir.filePath("docs1"), "/home/Drive",
+                                    "two-way", "keep-both", true, false, 30, 0, "");
+            QTRY_COMPARE(backend.taskList().size(), 1);
+            const QString taskId = backend.taskList().first().id;
+            QVERIFY(backend.store()->saveManifest(taskId, {{"a.txt", {"a.txt", false, 1, 1, 1, HydrationState::Online, 1, {}}}}));
+
+            // Relinking to a different remote path clears old manifest.
+            backend.addOrUpdateTask(taskId, "Docs", dir.filePath("docs1"), "/Team/Other",
+                                    "two-way", "keep-both", true, false, 30, 0, "");
+            QVERIFY(backend.store()->loadManifest(taskId).isEmpty());
+
+            // Switching NAS pauses existing tasks and clears stale manifest.
+            QVERIFY(backend.store()->saveManifest(taskId, {{"b.txt", {"b.txt", false, 1, 1, 1, HydrationState::Online, 1, {}}}}));
+            backend.connectNas("https://nas2.local:5001", "alex", "pw", "", true);
+            QTRY_COMPARE(backend.serverHost(), QString("https://nas2.local:5001"));
+            QVERIFY(backend.taskList().first().paused);
+            QVERIFY(backend.store()->loadManifest(taskId).isEmpty());
+        }
+
+        // 10. Systemd unit escapes '%' specifiers and rejects newlines.
+        {
+            QTemporaryDir dir;
+            const QString fakeBin = fakeSystemctl(dir.path());
+            ServiceManager badSvc(dir.filePath("s1"), fakeBin, "/opt/bad\nExecStart=/bin/evil");
+            bool ok = true;
+            bool done = false;
+            badSvc.setEnabled(true, [&](bool r, const QString &) { ok = r; done = true; });
+            QTRY_VERIFY(done);
+            QVERIFY(!ok);
+
+            ServiceManager pctSvc(dir.filePath("s2"), fakeBin, "/opt/100%/omadrive");
+            done = false;
+            pctSvc.setEnabled(true, [&](bool r, const QString &) { QVERIFY(r); done = true; });
+            QTRY_VERIFY(done);
+            QFile unit(pctSvc.unitFilePath());
+            QVERIFY(unit.open(QIODevice::ReadOnly));
+            QVERIFY(unit.readAll().contains("ExecStart=\"/opt/100%%/omadrive\" daemon"));
+        }
     }
 
     void serviceManagerWritesUnitAndToggles() {

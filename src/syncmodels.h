@@ -68,9 +68,25 @@ struct SyncEntry {
     qint64 remoteMtime = 0;
     HydrationState state = HydrationState::Hydrated;
     qint64 lastAccessedAt = 0;
+    QString contentSha256;
 
     QJsonObject toJson() const;
     static SyncEntry fromJson(const QString &relPath, const QJsonObject &obj);
+};
+
+struct ManifestBinding {
+    QString host;
+    QString username;
+    QString localPath;
+    QString remotePath;
+
+    bool isEmpty() const { return host.isEmpty() && username.isEmpty() && localPath.isEmpty() && remotePath.isEmpty(); }
+    bool matches(const ManifestBinding &other) const {
+        return host == other.host && username == other.username
+            && localPath == other.localPath && remotePath == other.remotePath;
+    }
+    QJsonObject toJson() const;
+    static ManifestBinding fromJson(const QJsonObject &obj);
 };
 
 using SyncManifest = QHash<QString, SyncEntry>;

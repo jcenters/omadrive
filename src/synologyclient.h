@@ -3,11 +3,28 @@
 #include <QHash>
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QSet>
+#include <QSslError>
 #include <QString>
 #include <QStringList>
 #include <functional>
 
 #include "syncmodels.h"
+
+struct UploadResult {
+    bool ok = false;
+    qint64 remoteMtimeSecs = 0;
+    qint64 size = 0;
+    QString sha256;
+    QString error;
+};
+
+struct DownloadResult {
+    bool ok = false;
+    qint64 size = 0;
+    QString sha256;
+    QString error;
+};
 
 class RemoteClient : public QObject {
     Q_OBJECT
@@ -22,6 +39,7 @@ public:
     virtual QString host() const = 0;
     virtual QString username() const = 0;
     virtual QString pinnedCertSha256() const { return {}; }
+    virtual QString pendingCertSha256() const { return {}; }
 
     virtual void connectServer(const QString &otpCode,
                                std::function<void(bool ok, bool otpRequired, const QString &error)> callback) = 0;
@@ -35,11 +53,11 @@ public:
 
     virtual void createFolder(const QString &remotePath,
                               std::function<void(bool ok, const QString &error)> callback) = 0;
-    virtual void uploadFile(const QString &localPath, const QString &remotePath, qint64 localMtimeSecs,
-                            std::function<void(bool ok, qint64 remoteMtimeSecs, const QString &error)> callback) = 0;
+    virtual void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
+                            qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) = 0;
     virtual void downloadFile(const QString &remotePath, const QString &localPath, qint64 remoteMtimeSecs,
-                              std::function<void(bool ok, const QString &error)> callback) = 0;
-    virtual void deletePath(const QString &remotePath,
+                              std::function<void(const DownloadResult &result)> callback) = 0;
+    virtual void deletePath(const QString &remotePath, bool isDir,
                             std::function<void(bool ok, const QString &error)> callback) = 0;
 };
 
@@ -55,6 +73,7 @@ public:
     QString host() const override { return m_baseUrl; }
     QString username() const override { return m_username; }
     QString pinnedCertSha256() const override { return m_pinnedCertSha256; }
+    QString pendingCertSha256() const override { return m_pendingCertSha256; }
 
     void connectServer(const QString &otpCode,
                        std::function<void(bool ok, bool otpRequired, const QString &error)> callback) override;
@@ -68,11 +87,11 @@ public:
 
     void createFolder(const QString &remotePath,
                       std::function<void(bool ok, const QString &error)> callback) override;
-    void uploadFile(const QString &localPath, const QString &remotePath, qint64 localMtimeSecs,
-                    std::function<void(bool ok, qint64 remoteMtimeSecs, const QString &error)> callback) override;
+    void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
+                    qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) override;
     void downloadFile(const QString &remotePath, const QString &localPath, qint64 remoteMtimeSecs,
-                      std::function<void(bool ok, const QString &error)> callback) override;
-    void deletePath(const QString &remotePath,
+                      std::function<void(const DownloadResult &result)> callback) override;
+    void deletePath(const QString &remotePath, bool isDir,
                     std::function<void(bool ok, const QString &error)> callback) override;
 
     static QString normalizeHost(const QString &host);
@@ -80,6 +99,8 @@ public:
     static bool isValidApiPath(const QString &path);
     static QString sanitizeHeaderFilename(const QString &name);
     static bool matchesPinnedFingerprint(const QString &expectedSha256, const QString &actualSha256);
+    static bool isAllowedPinnedSslError(QSslError::SslError error);
+    static QString formatFingerprint(const QString &sha256Hex);
 
 private:
     struct ApiInfo {
@@ -92,6 +113,7 @@ private:
     QNetworkRequest makeRequest(const QUrl &url) const;
     void attachTlsPolicy(QNetworkReply *reply);
     QString formatNetworkError(QNetworkReply *reply) const;
+    void clearSensitiveAuth();
 
     void discoverApis(std::function<void(bool ok, const QString &error)> callback);
     void performLogin(const QString &otpCode,
@@ -101,6 +123,7 @@ private:
     void listTreeStep(const QString &rootRemote, const QStringList &ignorePatterns, QStringList pendingDirs,
                       QSet<QString> visitedDirs, SyncManifest accumulated,
                       std::function<void(bool ok, const SyncManifest &manifest, const QString &error)> callback);
+    void sendDeleteRequest(const QString &remotePath, std::function<void(bool ok, const QString &error)> callback);
 
     QNetworkAccessManager m_nam;
     QString m_baseUrl;
@@ -108,7 +131,9 @@ private:
     QString m_password;
     bool m_verifyTls = true;
     QString m_pinnedCertSha256;
+    QString m_pendingCertSha256;
     bool m_tlsPinMismatch = false;
+    bool m_tlsPinConfirmationRequired = false;
     QString m_sid;
     QString m_synoToken;
     QHash<QString, ApiInfo> m_apis;

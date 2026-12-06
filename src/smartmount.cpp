@@ -286,7 +286,13 @@ int omadrive_truncate(const char *path, off_t size, struct fuse_file_info *fi) {
     const QByteArray local = cachePathFor(s, relFromFusePath(path));
     if (local.isEmpty())
         return -EACCES;
-    return ::truncate(local.constData(), size) < 0 ? -errno : 0;
+    const int fd = ::open(local.constData(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    const int res = ::ftruncate(fd, size);
+    const int err = errno;
+    ::close(fd);
+    return res < 0 ? -err : 0;
 }
 
 int omadrive_mkdir(const char *path, mode_t mode) {
@@ -450,7 +456,7 @@ bool SmartMount::mountTask(const SyncTask &task, QString *error) {
 
     QByteArray prog = "omadrive";
     QByteArray optFlag = "-o";
-    QByteArray optVal = "fsname=omadrive,subtype=synology";
+    QByteArray optVal = "fsname=omadrive,subtype=synology,default_permissions,nosuid,nodev";
     char *argv[] = {prog.data(), optFlag.data(), optVal.data(), nullptr};
     struct fuse_args args = FUSE_ARGS_INIT(3, argv);
 
