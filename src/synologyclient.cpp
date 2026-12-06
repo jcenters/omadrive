@@ -92,6 +92,10 @@ QString jsonStringArray(const QStringList &values) {
     return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
 }
 
+bool isSessionExpiredCode(int code) {
+    return code == 106 || code == 107 || code == 119;
+}
+
 QString certSha256(const QSslCertificate &cert) {
     if (cert.isNull())
         return {};
@@ -672,6 +676,11 @@ void SynologyClient::disconnectServer(std::function<void()> callback) {
 }
 
 void SynologyClient::listShares(std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) {
+    listSharesImpl(false, std::move(callback));
+}
+
+void SynologyClient::listSharesImpl(bool retried,
+                                    std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) {
     if (m_useDriveApi) {
         const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.TeamFolders"), QStringLiteral("entry.cgi"), {});
         QNetworkReply *reply = postForm(url, {
@@ -679,7 +688,7 @@ void SynologyClient::listShares(std::function<void(bool ok, const QList<RemoteIt
             {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.TeamFolders"), 1))},
             {QStringLiteral("method"), QStringLiteral("list")},
         });
-        connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, retried, callback]() {
             reply->deleteLater();
             if (reply->error() != QNetworkReply::NoError) {
                 if (callback)
@@ -689,6 +698,17 @@ void SynologyClient::listShares(std::function<void(bool ok, const QList<RemoteIt
             const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
             if (!root.value(QStringLiteral("success")).toBool()) {
                 const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+                if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
+                    performLogin({}, [this, callback](bool ok, bool, const QString &err) {
+                        if (!ok) {
+                            if (callback)
+                                callback(false, {}, err);
+                            return;
+                        }
+                        listSharesImpl(true, callback);
+                    });
+                    return;
+                }
                 if (callback)
                     callback(false, {}, describeErrorCode(code, false));
                 return;
@@ -728,7 +748,7 @@ void SynologyClient::listShares(std::function<void(bool ok, const QList<RemoteIt
 
     QNetworkReply *reply = m_nam.get(makeRequest(url));
     attachTlsPolicy(reply);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, retried, callback]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
@@ -739,6 +759,17 @@ void SynologyClient::listShares(std::function<void(bool ok, const QList<RemoteIt
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+            if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
+                performLogin({}, [this, callback](bool ok, bool, const QString &err) {
+                    if (!ok) {
+                        if (callback)
+                            callback(false, {}, err);
+                        return;
+                    }
+                    listSharesImpl(true, callback);
+                });
+                return;
+            }
             if (callback)
                 callback(false, {}, describeErrorCode(code, false));
             return;
@@ -804,7 +835,7 @@ void SynologyClient::listFolderPage(const QString &remotePath, int offset, QList
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
-            if (code == 119 && !retried && !m_password.isEmpty()) {
+            if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
                 performLogin({}, [this, remotePath, offset, accumulated, callback](bool ok, bool, const QString &err) {
                     if (!ok) {
                         if (callback)
@@ -914,6 +945,11 @@ void SynologyClient::listTreeStep(const QString &rootRemote, const QStringList &
 }
 
 void SynologyClient::createFolder(const QString &remotePath, std::function<void(bool ok, const QString &error)> callback) {
+    createFolderImpl(remotePath, false, std::move(callback));
+}
+
+void SynologyClient::createFolderImpl(const QString &remotePath, bool retried,
+                                      std::function<void(bool ok, const QString &error)> callback) {
     const QString norm = normalizeRemotePath(remotePath);
     QNetworkReply *reply = nullptr;
     if (m_useDriveApi) {
@@ -940,7 +976,7 @@ void SynologyClient::createFolder(const QString &remotePath, std::function<void(
         reply = m_nam.get(makeRequest(url));
         attachTlsPolicy(reply);
     }
-    connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, norm, retried, callback]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
@@ -950,6 +986,17 @@ void SynologyClient::createFolder(const QString &remotePath, std::function<void(
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+            if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
+                performLogin({}, [this, norm, callback](bool ok, bool, const QString &err) {
+                    if (!ok) {
+                        if (callback)
+                            callback(false, err);
+                        return;
+                    }
+                    createFolderImpl(norm, true, callback);
+                });
+                return;
+            }
             if (callback)
                 callback(false, describeErrorCode(code, false));
             return;
@@ -961,6 +1008,12 @@ void SynologyClient::createFolder(const QString &remotePath, std::function<void(
 
 void SynologyClient::uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
                                 qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) {
+    uploadFileImpl(localRootPath, relativePath, remotePath, localMtimeSecs, false, std::move(callback));
+}
+
+void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
+                                    qint64 localMtimeSecs, bool retried,
+                                    std::function<void(const UploadResult &result)> callback) {
     QString openErr;
     const int fd = SyncStore::openContainedReadOnly(localRootPath, relativePath, &openErr);
     if (fd < 0) {
@@ -1052,7 +1105,8 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
     hashingDevice->setParent(reply);
     attachTlsPolicy(reply);
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, hashingDevice, localMtimeSecs, callback]() {
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, hashingDevice, localRootPath, relativePath, norm, localMtimeSecs, retried, callback]() {
         const qint64 sentSize = hashingDevice->bytesTransferred();
         const QString sentSha = hashingDevice->sha256Hex();
         reply->deleteLater();
@@ -1064,6 +1118,17 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+            if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
+                performLogin({}, [this, localRootPath, relativePath, norm, localMtimeSecs, callback](bool ok, bool, const QString &err) {
+                    if (!ok) {
+                        if (callback)
+                            callback({false, 0, 0, {}, err, {}, 0, {}, {}});
+                        return;
+                    }
+                    uploadFileImpl(localRootPath, relativePath, norm, localMtimeSecs, true, callback);
+                });
+                return;
+            }
             if (callback)
                 callback({false, 0, 0, {}, describeErrorCode(code, false), {}, 0, {}, {}});
             return;
@@ -1085,6 +1150,12 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
 void SynologyClient::downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
                                   qint64 remoteMtimeSecs, bool noOverwrite,
                                   std::function<void(const DownloadResult &result)> callback) {
+    downloadFileImpl(remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, false, std::move(callback));
+}
+
+void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
+                                      qint64 remoteMtimeSecs, bool noOverwrite, bool retried,
+                                      std::function<void(const DownloadResult &result)> callback) {
     QString leafName;
     QString dirErr;
     const int parentFd = SyncStore::openContainedParentDir(localRootPath, relativePath, true, &leafName, &dirErr);
@@ -1214,7 +1285,7 @@ void SynologyClient::downloadFile(const QString &remotePath, const QString &loca
     });
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, st, checkHeaders, writeChunk, remoteMtimeSecs, noOverwrite, callback]() {
+            [this, reply, st, checkHeaders, writeChunk, remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, retried, callback]() {
         reply->deleteLater();
         checkHeaders();
         const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -1238,6 +1309,17 @@ void SynologyClient::downloadFile(const QString &remotePath, const QString &loca
                 && !doc.object().value(QLatin1String("success")).toBool(true)) {
                 const int code = doc.object().value(QLatin1String("error")).toObject().value(QLatin1String("code")).toInt();
                 st->cleanup(true);
+                if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
+                    performLogin({}, [this, remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, callback](bool ok, bool, const QString &err) {
+                        if (!ok) {
+                            if (callback)
+                                callback({false, 0, {}, err});
+                            return;
+                        }
+                        downloadFileImpl(remotePath, localRootPath, relativePath, remoteMtimeSecs, noOverwrite, true, callback);
+                    });
+                    return;
+                }
                 if (callback)
                     callback({false, 0, {}, describeErrorCode(code, false)});
                 return;
@@ -1299,7 +1381,7 @@ void SynologyClient::deletePath(const QString &remotePath, bool isDir,
                                 std::function<void(bool ok, const QString &error)> callback) {
     const QString norm = normalizeRemotePath(remotePath);
     if (!isDir) {
-        sendDeleteRequest(norm, callback);
+        sendDeleteRequest(norm, false, callback);
         return;
     }
 
@@ -1316,11 +1398,13 @@ void SynologyClient::deletePath(const QString &remotePath, bool isDir,
                 callback(true, {});
             return;
         }
-        sendDeleteRequest(norm, callback);
+        sendDeleteRequest(norm, false, callback);
     });
 }
 
-void SynologyClient::sendDeleteRequest(const QString &remotePath, std::function<void(bool ok, const QString &error)> callback) {
+void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried,
+                                       std::function<void(bool ok, const QString &error)> callback) {
+    const QString norm = normalizeRemotePath(remotePath);
     QNetworkReply *reply = nullptr;
     if (m_useDriveApi) {
         const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {});
@@ -1328,21 +1412,21 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, std::function<
             {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.Files")},
             {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.Files"), 2))},
             {QStringLiteral("method"), QStringLiteral("delete")},
-            {QStringLiteral("files"), jsonStringArray({normalizeRemotePath(remotePath)})},
+            {QStringLiteral("files"), jsonStringArray({norm})},
         });
     } else {
         const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Delete"), QStringLiteral("entry.cgi"), {
             {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Delete")},
             {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.Delete"), 2))},
             {QStringLiteral("method"), QStringLiteral("delete")},
-            {QStringLiteral("path"), normalizeRemotePath(remotePath)},
+            {QStringLiteral("path"), norm},
             {QStringLiteral("recursive"), QStringLiteral("false")},
         });
         reply = m_nam.get(makeRequest(url));
         attachTlsPolicy(reply);
     }
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, norm, retried, callback]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
@@ -1352,6 +1436,17 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, std::function<
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+            if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
+                performLogin({}, [this, norm, callback](bool ok, bool, const QString &err) {
+                    if (!ok) {
+                        if (callback)
+                            callback(false, err);
+                        return;
+                    }
+                    sendDeleteRequest(norm, true, callback);
+                });
+                return;
+            }
             // 408 (FileStation) / 1002 (Drive) mean the path is already gone on
             // the NAS; 900 and other errors are real deletion failures.
             if (code == 408 || (m_useDriveApi && code == 1002)) {

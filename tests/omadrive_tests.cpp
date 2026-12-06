@@ -458,6 +458,8 @@ public:
     bool injectIncompletePage = false;
     int injectCreateFolderErrorCode = 0;
     int injectDeleteErrorCode = 0;
+    bool expireNextSessionOnce = false;
+    int loginCount = 0;
     bool lastDeleteRecursive = true;
     QHash<QString, QByteArray> storedFiles{
         {QStringLiteral("/home/Drive/hello.txt"), "hello from nas"},
@@ -519,12 +521,19 @@ private:
                 sendResponse(sock, R"({"success":false,"error":{"code":403}})");
                 return;
             }
+            ++loginCount;
             sendResponse(sock, R"({"success":true,"data":{"sid":"sid_test_1","synotoken":"tok_1"}})");
             return;
         }
 
         if (api == QLatin1String("SYNO.API.Auth") && method == QLatin1String("logout")) {
             sendResponse(sock, R"({"success":true})");
+            return;
+        }
+
+        if (expireNextSessionOnce) {
+            expireNextSessionOnce = false;
+            sendResponse(sock, R"({"success":false,"error":{"code":119}})", "application/json");
             return;
         }
 
@@ -2648,6 +2657,91 @@ private slots:
         }
     }
 
+    void sessionExpiryAutoReauthAcrossOperations() {
+        MockDsmServer dsm;
+        QVERIFY(dsm.start());
+
+        SynologyClient client;
+        client.configure(dsm.url(), "alex", "secret", true);
+        bool done = false;
+        client.connectServer({}, [&](bool ok, bool, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QCOMPARE(dsm.loginCount, 1);
+
+        // 1. listShares recovers transparently from code 119.
+        dsm.expireNextSessionOnce = true;
+        done = false;
+        client.listShares([&](bool ok, const QList<RemoteItem> &items, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            QVERIFY(!items.isEmpty());
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QCOMPARE(dsm.loginCount, 2);
+
+        // 2. listFolder recovers transparently from code 119.
+        dsm.expireNextSessionOnce = true;
+        done = false;
+        client.listFolder("/home/Drive", [&](bool ok, const QList<RemoteItem> &items, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            QVERIFY(!items.isEmpty());
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QCOMPARE(dsm.loginCount, 3);
+
+        // 3. createFolder recovers transparently from code 119.
+        dsm.expireNextSessionOnce = true;
+        done = false;
+        client.createFolder("/home/Drive/reauth_dir", [&](bool ok, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QCOMPARE(dsm.loginCount, 4);
+
+        // 4. uploadFile recovers transparently from code 119.
+        QTemporaryDir dir;
+        QVERIFY(write(dir.filePath("up.txt"), "reauth-upload-payload"));
+        dsm.expireNextSessionOnce = true;
+        done = false;
+        client.uploadFile(dir.path(), "up.txt", "/home/Drive/up.txt", 1700000300, [&](const UploadResult &res) {
+            QVERIFY2(res.ok, qPrintable(res.error));
+            QCOMPARE(res.size, 21);
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QCOMPARE(dsm.loginCount, 5);
+        QVERIFY(dsm.lastUploadedBody.contains("reauth-upload-payload"));
+
+        // 5. downloadFile recovers transparently from code 119.
+        dsm.expireNextSessionOnce = true;
+        done = false;
+        client.downloadFile("/home/Drive/hello.txt", dir.path(), "dl.txt", 1700000100, false, [&](const DownloadResult &res) {
+            QVERIFY2(res.ok, qPrintable(res.error));
+            QCOMPARE(res.size, 14);
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QCOMPARE(dsm.loginCount, 6);
+        QFile dl(dir.filePath("dl.txt"));
+        QVERIFY(dl.open(QIODevice::ReadOnly));
+        QCOMPARE(dl.readAll(), QByteArray("hello from nas"));
+
+        // 6. deletePath recovers transparently from code 119.
+        dsm.expireNextSessionOnce = true;
+        done = false;
+        client.deletePath("/home/Drive/hello.txt", false, [&](bool ok, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            done = true;
+        });
+        QTRY_VERIFY(done);
+        QCOMPARE(dsm.loginCount, 7);
+    }
+
     void liveSynologyDrivePhasedVerification() {
         const QString envPath = qEnvironmentVariable("OMADRIVE_LIVE_ENV");
         if (envPath.isEmpty() || !QFileInfo::exists(envPath))
@@ -2947,6 +3041,81 @@ private slots:
         QString offloadErr;
         QVERIFY2(smartEngine.offloadFile(smartTask, QStringLiteral("b.txt"), &offloadErr), qPrintable(offloadErr));
         QVERIFY(!QFile::exists(smartDir.filePath("local/b.txt")));
+
+        // Special-character filenames + 64 MB binary streaming round-trip on live DS920+!
+        QTemporaryDir soakDir;
+        QVERIFY(QDir().mkpath(soakDir.filePath("up")));
+        QVERIFY(QDir().mkpath(soakDir.filePath("down")));
+
+        const QStringList specialNames{
+            QStringLiteral("report [v1] #2 (draft) %.txt"),
+            QStringLiteral("café résumé.txt"),
+            QStringLiteral("trailing space .txt"),
+        };
+        for (const QString &name : specialNames) {
+            const QByteArray body = QStringLiteral("payload for %1").arg(name).toUtf8();
+            QVERIFY(write(soakDir.filePath(QStringLiteral("up/") + name), body));
+            done = false;
+            client.uploadFile(soakDir.filePath("up"), name, agentTestRemote + QLatin1Char('/') + name,
+                              1700000500, [&](const UploadResult &res) {
+                QVERIFY2(res.ok, qPrintable(name + QStringLiteral(" upload failed: ") + res.error));
+                QCOMPARE(res.size, body.size());
+                done = true;
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(done, 45000);
+
+            done = false;
+            client.downloadFile(agentTestRemote + QLatin1Char('/') + name, soakDir.filePath("down"), name,
+                                0, false, [&](const DownloadResult &res) {
+                QVERIFY2(res.ok, qPrintable(name + QStringLiteral(" download failed: ") + res.error));
+                QCOMPARE(res.size, body.size());
+                done = true;
+            });
+            QTRY_VERIFY_WITH_TIMEOUT(done, 45000);
+            QFile df(soakDir.filePath(QStringLiteral("down/") + name));
+            QVERIFY(df.open(QIODevice::ReadOnly));
+            QCOMPARE(df.readAll(), body);
+        }
+
+        // 64 MB streaming upload + download + exact SHA-256 verification.
+        const QString bigName = QStringLiteral("soak-64mb.bin");
+        const QString bigLocal = soakDir.filePath(QStringLiteral("up/") + bigName);
+        QCryptographicHash bigHasher(QCryptographicHash::Sha256);
+        {
+            QFile bf(bigLocal);
+            QVERIFY(bf.open(QIODevice::WriteOnly));
+            QByteArray chunk(1024 * 1024, '\0');
+            for (int mb = 0; mb < 64; ++mb) {
+                chunk.fill(static_cast<char>((mb * 31 + 7) & 0xff));
+                QCOMPARE(bf.write(chunk), chunk.size());
+                bigHasher.addData(chunk);
+            }
+        }
+        const QString expectedBigSha = QString::fromLatin1(bigHasher.result().toHex()).toLower();
+
+        done = false;
+        QString uploadedBigSha;
+        client.uploadFile(soakDir.filePath("up"), bigName, agentTestRemote + QLatin1Char('/') + bigName,
+                          1700000600, [&](const UploadResult &res) {
+            QVERIFY2(res.ok, qPrintable(res.error));
+            QCOMPARE(res.size, 64LL * 1024 * 1024);
+            uploadedBigSha = res.sha256;
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 180000);
+        QCOMPARE(uploadedBigSha, expectedBigSha);
+
+        done = false;
+        QString downloadedBigSha;
+        client.downloadFile(agentTestRemote + QLatin1Char('/') + bigName, soakDir.filePath("down"), bigName,
+                            0, false, [&](const DownloadResult &res) {
+            QVERIFY2(res.ok, qPrintable(res.error));
+            QCOMPARE(res.size, 64LL * 1024 * 1024);
+            downloadedBigSha = res.sha256;
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 180000);
+        QCOMPARE(downloadedBigSha, expectedBigSha);
     }
 
     void serviceManagerWritesUnitAndToggles() {

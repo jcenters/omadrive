@@ -130,12 +130,23 @@ private:
     void discoverApis(std::function<void(bool ok, const QString &error)> callback);
     void performLogin(const QString &otpCode,
                       std::function<void(bool ok, bool otpRequired, const QString &error)> callback);
+    void listSharesImpl(bool retried,
+                        std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback);
     void listFolderPage(const QString &remotePath, int offset, QList<RemoteItem> accumulated, bool retried,
                         std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback);
     void listTreeStep(const QString &rootRemote, const QStringList &ignorePatterns, QStringList pendingDirs,
                       QSet<QString> visitedDirs, SyncManifest accumulated,
                       std::function<void(bool ok, const SyncManifest &manifest, const QString &error)> callback);
-    void sendDeleteRequest(const QString &remotePath, std::function<void(bool ok, const QString &error)> callback);
+    void createFolderImpl(const QString &remotePath, bool retried,
+                          std::function<void(bool ok, const QString &error)> callback);
+    void uploadFileImpl(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
+                        qint64 localMtimeSecs, bool retried,
+                        std::function<void(const UploadResult &result)> callback);
+    void downloadFileImpl(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
+                          qint64 remoteMtimeSecs, bool noOverwrite, bool retried,
+                          std::function<void(const DownloadResult &result)> callback);
+    void sendDeleteRequest(const QString &remotePath, bool retried,
+                           std::function<void(bool ok, const QString &error)> callback);
     void waitForDriveTask(const QString &taskId, int remainingAttempts,
                           std::function<void(bool ok, const QString &error)> callback);
     QNetworkReply *postForm(const QUrl &url, const QList<QPair<QString, QString>> &fields, int timeoutMs = 60000);
