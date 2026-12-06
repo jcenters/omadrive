@@ -140,6 +140,8 @@ public:
     }
 
     qint64 bytesTransferred() const { return m_bytesRead; }
+    qint64 expectedFileSize() const { return m_fileSize; }
+    bool wasTruncated() const { return m_truncated; }
     QString sha256Hex() const { return QString::fromLatin1(m_hasher.result().toHex()).toLower(); }
 
 protected:
@@ -161,14 +163,16 @@ protected:
         if (m_offset >= prefixEnd && m_offset < fileEnd && written < maxlen) {
             const qint64 want = qMin(maxlen - written, fileEnd - m_offset);
             const qint64 n = m_file.read(data + written, want);
-            if (n < 0)
-                return written > 0 ? written : -1;
-            if (n > 0) {
-                m_hasher.addData(QByteArrayView(data + written, n));
-                m_bytesRead += n;
-                m_offset += n;
-                written += n;
+            if (n <= 0) {
+                // Unexpected read error or mid-upload file truncation: fail the
+                // stream cleanly instead of stalling short of Content-Length.
+                m_truncated = true;
+                return -1;
             }
+            m_hasher.addData(QByteArrayView(data + written, n));
+            m_bytesRead += n;
+            m_offset += n;
+            written += n;
         }
         if (m_offset >= fileEnd && m_offset < totalEnd && written < maxlen) {
             const qint64 sufOff = m_offset - fileEnd;
@@ -187,6 +191,7 @@ private:
     QByteArray m_prefix;
     QByteArray m_suffix;
     bool m_opened = false;
+    bool m_truncated = false;
     qint64 m_fileSize = 0;
     qint64 m_offset = 0;
     qint64 m_bytesRead = 0;
@@ -1108,11 +1113,16 @@ void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString 
     connect(reply, &QNetworkReply::finished, this,
             [this, reply, hashingDevice, localRootPath, relativePath, norm, localMtimeSecs, retried, callback]() {
         const qint64 sentSize = hashingDevice->bytesTransferred();
+        const qint64 expectedSize = hashingDevice->expectedFileSize();
+        const bool truncated = hashingDevice->wasTruncated() || (sentSize != expectedSize);
         const QString sentSha = hashingDevice->sha256Hex();
         reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) {
+        if (reply->error() != QNetworkReply::NoError || truncated) {
+            const QString err = reply->error() != QNetworkReply::NoError
+                ? formatNetworkError(reply)
+                : tr("Local file changed during upload.");
             if (callback)
-                callback({false, 0, 0, {}, tr("Upload failed: %1").arg(formatNetworkError(reply)), {}, 0, {}, {}});
+                callback({false, 0, 0, {}, tr("Upload failed: %1").arg(err), {}, 0, {}, {}});
             return;
         }
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
@@ -1490,9 +1500,21 @@ void SynologyClient::waitForDriveTask(const QString &taskId, int remainingAttemp
             return;
         }
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+        if (root.contains(QLatin1String("success")) && !root.value(QStringLiteral("success")).toBool()) {
+            const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+            if (callback)
+                callback(false, describeErrorCode(code, false));
+            return;
+        }
         const QJsonObject data = root.value(QStringLiteral("data")).toObject();
         const bool hasMore = data.value(QStringLiteral("has_more")).toBool(false);
-        const QString status = data.value(QStringLiteral("status")).toString();
+        const QString status = data.value(QStringLiteral("status")).toString().toLower();
+        if (status == QLatin1String("failed") || status == QLatin1String("error")
+            || data.value(QStringLiteral("failed")).toInt(0) > 0) {
+            if (callback)
+                callback(false, tr("Remote delete task failed on the NAS."));
+            return;
+        }
         if (hasMore || status == QLatin1String("in_progress") || status == QLatin1String("running")) {
             QTimer::singleShot(150, this, [this, taskId, remainingAttempts, callback]() {
                 waitForDriveTask(taskId, remainingAttempts - 1, callback);

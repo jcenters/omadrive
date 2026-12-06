@@ -105,9 +105,10 @@ bool isSafeTaskRoot(const SyncStore *store, const SyncTask &task, QString *reaso
         // the private cache root (never touching the FUSE mountpoint itself, which
         // would recurse into FUSE during hydrateBlocking). SmartMount::mountTask
         // validates task.localPath with isSafeLocalSyncRoot() before mounting.
+        const QString cacheRoot = store ? store->storageRoot(task) : QString();
         if (!SyncStore::isSafeTaskId(task.id) || !QDir::isAbsolutePath(task.localPath)
-            || !store || store->storageRoot(task).isEmpty()) {
-            if (reason)
+            || cacheRoot.isEmpty() || !SyncStore::isSafeLocalSyncRoot(cacheRoot, reason)) {
+            if (reason && reason->isEmpty())
                 *reason = QStringLiteral("Invalid mount-on-demand task root.");
             return false;
         }

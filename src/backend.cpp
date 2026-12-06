@@ -180,14 +180,13 @@ void Backend::connectStoredCredentials(std::function<void(bool ok, const QString
             return;
         }
         m_credentials->loadPassword(m_server.host, QStringLiteral("did:") + m_server.username,
-                                    [this, password, callback](const QString &deviceId, const QString &) {
-            const QString effDid = !deviceId.isEmpty() ? deviceId : qEnvironmentVariable("SYNO_DEVICE_ID");
-            const QString effDevName = !m_server.deviceName.isEmpty()
-                ? m_server.deviceName
-                : (qEnvironmentVariable("SYNO_DEVICE_NAME").isEmpty() ? QStringLiteral("omadrive")
-                                                                      : qEnvironmentVariable("SYNO_DEVICE_NAME"));
-            m_client->configure(m_server.host, m_server.username, password, m_server.verifyTls,
-                                m_server.pinnedCertSha256, effDid, effDevName);
+                                    [this, pwCopy = QString(password), callback](const QString &deviceId, const QString &) mutable {
+            const QString effDevName = m_server.deviceName.trimmed().isEmpty()
+                ? QStringLiteral("omadrive")
+                : m_server.deviceName.trimmed();
+            m_client->configure(m_server.host, m_server.username, pwCopy, m_server.verifyTls,
+                                m_server.pinnedCertSha256, deviceId, effDevName);
+            pwCopy.fill(QChar('\0'));
             m_client->connectServer({}, [this, callback](bool ok, bool otpReq, const QString &err) {
                 m_connecting = false;
                 m_otpRequired = otpReq;
