@@ -1,0 +1,115 @@
+#pragma once
+
+#include <QHash>
+#include <QNetworkAccessManager>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+#include <functional>
+
+#include "syncmodels.h"
+
+class RemoteClient : public QObject {
+    Q_OBJECT
+
+public:
+    explicit RemoteClient(QObject *parent = nullptr) : QObject(parent) {}
+    ~RemoteClient() override = default;
+
+    virtual void configure(const QString &host, const QString &username, const QString &password,
+                           bool verifyTls, const QString &pinnedCertSha256 = {}) = 0;
+    virtual bool isConnected() const = 0;
+    virtual QString host() const = 0;
+    virtual QString username() const = 0;
+    virtual QString pinnedCertSha256() const { return {}; }
+
+    virtual void connectServer(const QString &otpCode,
+                               std::function<void(bool ok, bool otpRequired, const QString &error)> callback) = 0;
+    virtual void disconnectServer(std::function<void()> callback) = 0;
+
+    virtual void listShares(std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) = 0;
+    virtual void listFolder(const QString &remotePath,
+                            std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) = 0;
+    virtual void listTree(const QString &remotePath, const QStringList &ignorePatterns,
+                          std::function<void(bool ok, const SyncManifest &manifest, const QString &error)> callback) = 0;
+
+    virtual void createFolder(const QString &remotePath,
+                              std::function<void(bool ok, const QString &error)> callback) = 0;
+    virtual void uploadFile(const QString &localPath, const QString &remotePath, qint64 localMtimeSecs,
+                            std::function<void(bool ok, qint64 remoteMtimeSecs, const QString &error)> callback) = 0;
+    virtual void downloadFile(const QString &remotePath, const QString &localPath, qint64 remoteMtimeSecs,
+                              std::function<void(bool ok, const QString &error)> callback) = 0;
+    virtual void deletePath(const QString &remotePath,
+                            std::function<void(bool ok, const QString &error)> callback) = 0;
+};
+
+class SynologyClient : public RemoteClient {
+    Q_OBJECT
+
+public:
+    explicit SynologyClient(QObject *parent = nullptr);
+
+    void configure(const QString &host, const QString &username, const QString &password,
+                   bool verifyTls, const QString &pinnedCertSha256 = {}) override;
+    bool isConnected() const override { return !m_sid.isEmpty(); }
+    QString host() const override { return m_baseUrl; }
+    QString username() const override { return m_username; }
+    QString pinnedCertSha256() const override { return m_pinnedCertSha256; }
+
+    void connectServer(const QString &otpCode,
+                       std::function<void(bool ok, bool otpRequired, const QString &error)> callback) override;
+    void disconnectServer(std::function<void()> callback) override;
+
+    void listShares(std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) override;
+    void listFolder(const QString &remotePath,
+                    std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) override;
+    void listTree(const QString &remotePath, const QStringList &ignorePatterns,
+                  std::function<void(bool ok, const SyncManifest &manifest, const QString &error)> callback) override;
+
+    void createFolder(const QString &remotePath,
+                      std::function<void(bool ok, const QString &error)> callback) override;
+    void uploadFile(const QString &localPath, const QString &remotePath, qint64 localMtimeSecs,
+                    std::function<void(bool ok, qint64 remoteMtimeSecs, const QString &error)> callback) override;
+    void downloadFile(const QString &remotePath, const QString &localPath, qint64 remoteMtimeSecs,
+                      std::function<void(bool ok, const QString &error)> callback) override;
+    void deletePath(const QString &remotePath,
+                    std::function<void(bool ok, const QString &error)> callback) override;
+
+    static QString normalizeHost(const QString &host);
+    static QString describeErrorCode(int code, bool isAuth);
+    static bool isValidApiPath(const QString &path);
+    static QString sanitizeHeaderFilename(const QString &name);
+    static bool matchesPinnedFingerprint(const QString &expectedSha256, const QString &actualSha256);
+
+private:
+    struct ApiInfo {
+        QString path;
+        int maxVersion = 1;
+    };
+
+    QUrl apiUrl(const QString &apiName, const QString &fallbackPath, const QList<QPair<QString, QString>> &params) const;
+    int apiVersion(const QString &apiName, int preferredMax) const;
+    QNetworkRequest makeRequest(const QUrl &url) const;
+    void attachTlsPolicy(QNetworkReply *reply);
+    QString formatNetworkError(QNetworkReply *reply) const;
+
+    void discoverApis(std::function<void(bool ok, const QString &error)> callback);
+    void performLogin(const QString &otpCode,
+                      std::function<void(bool ok, bool otpRequired, const QString &error)> callback);
+    void listFolderPage(const QString &remotePath, int offset, QList<RemoteItem> accumulated, bool retried,
+                        std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback);
+    void listTreeStep(const QString &rootRemote, const QStringList &ignorePatterns, QStringList pendingDirs,
+                      QSet<QString> visitedDirs, SyncManifest accumulated,
+                      std::function<void(bool ok, const SyncManifest &manifest, const QString &error)> callback);
+
+    QNetworkAccessManager m_nam;
+    QString m_baseUrl;
+    QString m_username;
+    QString m_password;
+    bool m_verifyTls = true;
+    QString m_pinnedCertSha256;
+    bool m_tlsPinMismatch = false;
+    QString m_sid;
+    QString m_synoToken;
+    QHash<QString, ApiInfo> m_apis;
+};

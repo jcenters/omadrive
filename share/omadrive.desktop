@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Omadrive
+Comment=Native Synology Drive sync client with Smart Sync
+Comment[da]=Indbygget Synology Drive-synkroniseringsklient med Smart Sync
+Comment[ar]=عميل مزامنة Synology Drive أصلي مع المزامنة الذكية
+Exec=omadrive open
+Icon=omadrive
+Terminal=false
+Categories=Utility;Network;FileTransfer;
+StartupWMClass=omadrive

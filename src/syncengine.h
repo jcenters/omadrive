@@ -1,0 +1,118 @@
+#pragma once
+
+#include <QEventLoopLocker>
+#include <QFileSystemWatcher>
+#include <QHash>
+#include <QList>
+#include <QObject>
+#include <QSet>
+#include <QString>
+#include <QTimer>
+#include <functional>
+#include <memory>
+
+#include "syncmodels.h"
+#include "syncstore.h"
+#include "synologyclient.h"
+
+struct SyncAction {
+    enum class Kind {
+        CreateRemoteDir,
+        CreateLocalDir,
+        TrackOnlineDir,
+        TrackOnlineFile,
+        UpdateOnlineMeta,
+        UploadFile,
+        DownloadFile,
+        DeleteRemote,
+        DeleteLocal,
+        ResolveConflictKeepBoth,
+        AdoptExisting,
+        ForgetBaseline,
+    };
+
+    Kind kind = Kind::AdoptExisting;
+    QString relativePath;
+    qint64 size = 0;
+    qint64 localMtime = 0;
+    qint64 remoteMtime = 0;
+    HydrationState targetState = HydrationState::Hydrated;
+};
+
+struct SyncSummary {
+    int uploaded = 0;
+    int downloaded = 0;
+    int trackedOnline = 0;
+    int deletedRemote = 0;
+    int deletedLocal = 0;
+    int conflicts = 0;
+    int offloaded = 0;
+    int errors = 0;
+};
+
+class SyncEngine : public QObject {
+    Q_OBJECT
+
+public:
+    explicit SyncEngine(SyncStore *store, RemoteClient *client, QObject *parent = nullptr);
+
+    // Pure planners for deterministic unit testing and dry runs.
+    static QList<SyncAction> plan(const SyncTask &task, const SyncManifest &baseline,
+                                  const SyncManifest &local, const SyncManifest &remote);
+    static QStringList planOffloads(const SyncTask &task, const SyncManifest &manifest,
+                                    const SyncManifest &local, qint64 nowEpochSecs);
+    static QString conflictCopyName(const QString &relativePath, const QDateTime &when);
+
+    bool isSyncing() const { return m_syncing; }
+    QString currentTaskId() const { return m_currentTaskId; }
+    QString currentFile() const { return m_currentFile; }
+    int completedSteps() const { return m_completedSteps; }
+    int totalSteps() const { return m_totalSteps; }
+
+    void syncTask(const SyncTask &task, bool dryRun,
+                  std::function<void(bool ok, const SyncSummary &summary, const QString &error)> callback = {});
+
+    // Smart Sync actions on individual files.
+    void hydrateFile(const SyncTask &task, const QString &relativePath,
+                     std::function<void(bool ok, const QString &localFilePath, const QString &error)> callback = {});
+    bool offloadFile(const SyncTask &task, const QString &relativePath, QString *error = nullptr);
+    void pinFile(const SyncTask &task, const QString &relativePath, bool pinned,
+                 std::function<void(bool ok, const QString &error)> callback = {});
+    int runAutoOffload(const SyncTask &task, qint64 nowEpochSecs = 0);
+    void touchFileAccess(const SyncTask &task, const QString &relativePath, qint64 nowEpochSecs = 0);
+
+    // Reactive local file watching.
+    void watchTasks(const QList<SyncTask> &tasks);
+
+signals:
+    void syncingChanged();
+    void progressChanged();
+    void localChangeDetected(const QString &taskId);
+    void manifestChanged(const QString &taskId);
+    void activityLogged(const ActivityEvent &event);
+
+private:
+    void executeActions(const SyncTask &task, const QList<SyncAction> &actions, int index,
+                        SyncManifest manifest, SyncSummary summary,
+                        std::shared_ptr<QEventLoopLocker> locker,
+                        std::function<void(bool ok, const SyncSummary &summary, const QString &error)> callback);
+    void logEvent(const SyncTask &task, const QString &action, const QString &relativePath,
+                  qint64 size, const QString &detail = {}, bool isError = false);
+    void registerWatchSubtree(const QString &taskId, const QString &rootPath);
+    QString remoteFullPath(const SyncTask &task, const QString &relativePath) const;
+    QString localFullPath(const SyncTask &task, const QString &relativePath) const;
+
+    SyncStore *m_store = nullptr;
+    RemoteClient *m_client = nullptr;
+    bool m_syncing = false;
+    QString m_currentTaskId;
+    QString m_currentFile;
+    int m_completedSteps = 0;
+    int m_totalSteps = 0;
+
+    QFileSystemWatcher m_watcher;
+    QHash<QString, QString> m_watchPathToTaskId;
+    QSet<QString> m_pendingChangedTasks;
+    QTimer m_watchDebounce;
+    bool m_suppressWatch = false;
+};
