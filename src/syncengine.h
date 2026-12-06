@@ -38,6 +38,12 @@ struct SyncAction {
     qint64 localMtime = 0;
     qint64 remoteMtime = 0;
     HydrationState targetState = HydrationState::Hydrated;
+    QString remoteFileId = {};
+    qint64 remoteSyncId = 0;
+    QString remoteVersionId = {};
+    QString remoteHash = {};
+
+    static QString kindToString(Kind k);
 };
 
 struct SyncSummary {
@@ -49,6 +55,7 @@ struct SyncSummary {
     int conflicts = 0;
     int offloaded = 0;
     int errors = 0;
+    QList<SyncAction> plannedActions;
 };
 
 class SyncEngine : public QObject {
@@ -64,6 +71,8 @@ public:
                                     const SyncManifest &local, qint64 nowEpochSecs,
                                     const QString &rootPath = {});
     static QString conflictCopyName(const QString &relativePath, const QDateTime &when);
+    static bool checkMassDeleteBreaker(const SyncManifest &baseline, const QList<SyncAction> &actions,
+                                       int maxDeletes, int *plannedDeletesOut = nullptr, int *trackedFilesOut = nullptr);
 
     bool isSyncing() const { return m_syncing; }
     QString currentTaskId() const { return m_currentTaskId; }
@@ -72,7 +81,8 @@ public:
     int totalSteps() const { return m_totalSteps; }
 
     void syncTask(const SyncTask &task, bool dryRun,
-                  std::function<void(bool ok, const SyncSummary &summary, const QString &error)> callback = {});
+                  std::function<void(bool ok, const SyncSummary &summary, const QString &error)> callback = {},
+                  bool allowMassDelete = false, int maxDeletes = 10);
 
     // Smart Sync actions on individual files.
     void hydrateFile(const SyncTask &task, const QString &relativePath,

@@ -113,6 +113,7 @@
   "Local sync folder is missing or unmounted; aborting sync to prevent deletions.": "Local sync folder is missing or unmounted; aborting sync to prevent deletions.",
   "Login request failed: %1": "Login request failed: %1",
   "Manual offload only": "Manual offload only",
+  "Mass-delete circuit breaker tripped: %1 of %2 tracked files planned for deletion (limit %3 or 25%). Run with --allow-mass-delete to override.": "Mass-delete circuit breaker tripped: %1 of %2 tracked files planned for deletion (limit %3 or 25%). Run with --allow-mass-delete to override.",
   "Mount on-demand virtual folder (FUSE3)": "Mount on-demand virtual folder (FUSE3)",
   "Mount on-demand virtual folder (requires fuse3)": "Mount on-demand virtual folder (requires fuse3)",
   "NAS address (e.g. https://nas.local:5001)": "NAS address (e.g. https://nas.local:5001)",

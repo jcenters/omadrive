@@ -15,8 +15,12 @@ struct UploadResult {
     bool ok = false;
     qint64 remoteMtimeSecs = 0;
     qint64 size = 0;
-    QString sha256;
-    QString error;
+    QString sha256 = {};
+    QString error = {};
+    QString remoteFileId = {};
+    qint64 remoteSyncId = 0;
+    QString remoteVersionId = {};
+    QString remoteHash = {};
 };
 
 struct DownloadResult {
@@ -34,12 +38,15 @@ public:
     ~RemoteClient() override = default;
 
     virtual void configure(const QString &host, const QString &username, const QString &password,
-                           bool verifyTls, const QString &pinnedCertSha256 = {}) = 0;
+                           bool verifyTls, const QString &pinnedCertSha256 = {},
+                           const QString &deviceId = {}, const QString &deviceName = {}) = 0;
     virtual bool isConnected() const = 0;
     virtual QString host() const = 0;
     virtual QString username() const = 0;
     virtual QString pinnedCertSha256() const { return {}; }
     virtual QString pendingCertSha256() const { return {}; }
+    virtual QString deviceId() const { return {}; }
+    virtual bool usesDriveApi() const { return false; }
 
     virtual void connectServer(const QString &otpCode,
                                std::function<void(bool ok, bool otpRequired, const QString &error)> callback) = 0;
@@ -69,12 +76,15 @@ public:
     explicit SynologyClient(QObject *parent = nullptr);
 
     void configure(const QString &host, const QString &username, const QString &password,
-                   bool verifyTls, const QString &pinnedCertSha256 = {}) override;
+                   bool verifyTls, const QString &pinnedCertSha256 = {},
+                   const QString &deviceId = {}, const QString &deviceName = {}) override;
     bool isConnected() const override { return !m_sid.isEmpty(); }
     QString host() const override { return m_baseUrl; }
     QString username() const override { return m_username; }
     QString pinnedCertSha256() const override { return m_pinnedCertSha256; }
     QString pendingCertSha256() const override { return m_pendingCertSha256; }
+    QString deviceId() const override { return m_deviceId; }
+    bool usesDriveApi() const override { return m_useDriveApi; }
 
     void connectServer(const QString &otpCode,
                        std::function<void(bool ok, bool otpRequired, const QString &error)> callback) override;
@@ -126,12 +136,19 @@ private:
                       QSet<QString> visitedDirs, SyncManifest accumulated,
                       std::function<void(bool ok, const SyncManifest &manifest, const QString &error)> callback);
     void sendDeleteRequest(const QString &remotePath, std::function<void(bool ok, const QString &error)> callback);
+    void waitForDriveTask(const QString &taskId, int remainingAttempts,
+                          std::function<void(bool ok, const QString &error)> callback);
+    QNetworkReply *postForm(const QUrl &url, const QList<QPair<QString, QString>> &fields, int timeoutMs = 60000);
 
     QNetworkAccessManager m_nam;
     QString m_baseUrl;
     QString m_username;
     QString m_password;
+    QString m_deviceId;
+    QString m_deviceName = QStringLiteral("omadrive");
     bool m_verifyTls = true;
+    bool m_useDriveApi = false;
+    QString m_activeSession = QStringLiteral("FileStation");
     QString m_pinnedCertSha256;
     QString m_pendingCertSha256;
     bool m_tlsPinMismatch = false;

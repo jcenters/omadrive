@@ -250,7 +250,8 @@ public:
         }
     }
 
-    void configure(const QString &host, const QString &username, const QString &, bool, const QString & = {}) override {
+    void configure(const QString &host, const QString &username, const QString &, bool,
+                   const QString & = {}, const QString & = {}, const QString & = {}) override {
         currentHost = host;
         currentUser = username;
     }
@@ -341,26 +342,26 @@ public:
     void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
                     qint64 localMtimeSecs, std::function<void(const UploadResult &)> cb) override {
         if (shouldInjectFault()) {
-            dispatch([cb]() { if (cb) cb({false, 0, 0, {}, QStringLiteral("Injected upload fault")}); });
+            dispatch([cb]() { if (cb) cb({false, 0, 0, {}, QStringLiteral("Injected upload fault"), {}, 0, {}, {}}); });
             return;
         }
         QString err;
         const int fd = SyncStore::openContainedReadOnly(localRootPath, relativePath, &err);
         if (fd < 0) {
-            dispatch([cb, err]() { if (cb) cb({false, 0, 0, {}, err}); });
+            dispatch([cb, err]() { if (cb) cb({false, 0, 0, {}, err, {}, 0, {}, {}}); });
             return;
         }
         QFile f;
         if (!f.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
             const QString ferr = f.errorString();
-            dispatch([cb, ferr]() { if (cb) cb({false, 0, 0, {}, ferr}); });
+            dispatch([cb, ferr]() { if (cb) cb({false, 0, 0, {}, ferr, {}, 0, {}, {}}); });
             return;
         }
         const QByteArray bytes = f.readAll();
         const QString sha = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()).toLower();
         const qint64 mtime = localMtimeSecs > 0 ? localMtimeSecs : QDateTime::currentSecsSinceEpoch();
         files.insert(normalizeRemotePath(remotePath), {false, bytes, mtime});
-        dispatch([cb, mtime, bytes, sha]() { if (cb) cb({true, mtime, bytes.size(), sha, {}}); });
+        dispatch([cb, mtime, bytes, sha]() { if (cb) cb({true, mtime, bytes.size(), sha, {}, {}, 0, {}, {}}); });
     }
 
     void downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
@@ -2073,7 +2074,7 @@ private slots:
                 engine.syncTask(task, dryRun, [&](bool r, const SyncSummary &, const QString &) {
                     ok = r;
                     done = true;
-                });
+                }, /*allowMassDelete=*/true);
                 QTRY_VERIFY_WITH_TIMEOUT(done, 10000);
                 if (outOk)
                     *outOk = ok;
@@ -2545,6 +2546,407 @@ private slots:
             QVERIFY(!QFile::exists(localFile));
             QCOMPARE(store.loadManifest(task.id).value(QStringLiteral("item.txt")).state, HydrationState::Online);
         }
+    }
+
+    void massDeleteCircuitBreakerAndRemoteHashDetection() {
+        // 1. Circuit breaker unit checks: >10 deletes or >25% of >=4 tracked files trips.
+        {
+            SyncManifest base;
+            for (int i = 0; i < 4; ++i) {
+                SyncEntry e;
+                e.relativePath = QStringLiteral("f%1.txt").arg(i);
+                base.insert(e.relativePath, e);
+            }
+            QList<SyncAction> oneDel{{SyncAction::Kind::DeleteRemote, QStringLiteral("f0.txt"), false, 1, 0, 0, HydrationState::Hydrated}};
+            QVERIFY(!SyncEngine::checkMassDeleteBreaker(base, oneDel, 10)); // 1/4 = 25% allowed
+
+            QList<SyncAction> twoDel = oneDel;
+            twoDel.append({SyncAction::Kind::DeleteRemote, QStringLiteral("f1.txt"), false, 1, 0, 0, HydrationState::Hydrated});
+            QVERIFY(SyncEngine::checkMassDeleteBreaker(base, twoDel, 10)); // 2/4 = 50% > 25% trips!
+
+            SyncManifest largeBase;
+            for (int i = 0; i < 100; ++i) {
+                SyncEntry e;
+                e.relativePath = QStringLiteral("item%1.txt").arg(i);
+                largeBase.insert(e.relativePath, e);
+            }
+            QList<SyncAction> elevenDel;
+            for (int i = 0; i < 11; ++i)
+                elevenDel.append({SyncAction::Kind::DeleteLocal, QStringLiteral("item%1.txt").arg(i), false, 1, 0, 0, HydrationState::Hydrated});
+            QVERIFY(SyncEngine::checkMassDeleteBreaker(largeBase, elevenDel, 10)); // 11 > 10 trips!
+        }
+
+        // 2. End-to-end circuit breaker aborts before deleting, then succeeds with allowMassDelete=true.
+        {
+            QTemporaryDir dir;
+            SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+            FakeRemoteClient client;
+            client.connected = true;
+            client.currentHost = QStringLiteral("https://nas.local:5001");
+            client.currentUser = QStringLiteral("alex");
+
+            SyncTask task;
+            task.id = QStringLiteral("breaker");
+            task.name = QStringLiteral("Breaker");
+            task.localPath = dir.filePath("local");
+            task.remotePath = QStringLiteral("/home/Drive");
+            task.smartSync = false;
+            task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+            for (int i = 0; i < 4; ++i)
+                QVERIFY(write(dir.filePath(QStringLiteral("local/f%1.txt").arg(i)), QByteArray("data") + QByteArray::number(i)));
+
+            SyncEngine engine(&store, &client);
+            bool done = false;
+            engine.syncTask(task, false, [&](bool ok, const SyncSummary &, const QString &) { QVERIFY(ok); done = true; });
+            QTRY_VERIFY(done);
+            QCOMPARE(client.files.size(), 4);
+
+            // Delete 2 of 4 local files (50% > 25%) -> circuit breaker MUST abort and keep all 4 on NAS!
+            QFile::remove(dir.filePath("local/f0.txt"));
+            QFile::remove(dir.filePath("local/f1.txt"));
+            bool ok = true;
+            QString err;
+            done = false;
+            engine.syncTask(task, false, [&](bool r, const SyncSummary &, const QString &e) { ok = r; err = e; done = true; });
+            QTRY_VERIFY(done);
+            QVERIFY(!ok);
+            QVERIFY(err.contains(QStringLiteral("circuit breaker"), Qt::CaseInsensitive));
+            QCOMPARE(client.files.size(), 4);
+
+            // Explicit override proceeds.
+            done = false;
+            engine.syncTask(task, false, [&](bool r, const SyncSummary &s, const QString &e) {
+                QVERIFY2(r, qPrintable(e));
+                QCOMPARE(s.deletedRemote, 2);
+                done = true;
+            }, /*allowMassDelete=*/true);
+            QTRY_VERIFY(done);
+            QCOMPARE(client.files.size(), 2);
+        }
+
+        // 3. Remote change detected via remoteHash/remoteVersionId even when size & mtime are identical.
+        {
+            SyncTask task;
+            task.smartSync = false;
+            task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+            SyncEntry base;
+            base.relativePath = QStringLiteral("doc.txt");
+            base.size = 10;
+            base.localMtime = 1700000100;
+            base.remoteMtime = 1700000100;
+            base.remoteHash = QStringLiteral("hash_v1");
+            base.remoteVersionId = QStringLiteral("1");
+            SyncEntry loc = base;
+            SyncEntry rem = base;
+            rem.remoteHash = QStringLiteral("hash_v2");
+            rem.remoteVersionId = QStringLiteral("2");
+
+            const auto actions = SyncEngine::plan(task, {{"doc.txt", base}}, {{"doc.txt", loc}}, {{"doc.txt", rem}});
+            QCOMPARE(actions.size(), 1);
+            QCOMPARE(actions.first().kind, SyncAction::Kind::DownloadFile);
+        }
+    }
+
+    void liveSynologyDrivePhasedVerification() {
+        const QString envPath = qEnvironmentVariable("OMADRIVE_LIVE_ENV");
+        if (envPath.isEmpty() || !QFileInfo::exists(envPath))
+            QSKIP("Set OMADRIVE_LIVE_ENV to a local .env file to run live DSM 7.4 Drive verification");
+
+        QHash<QString, QString> env;
+        {
+            QFile ef(envPath);
+            QVERIFY(ef.open(QIODevice::ReadOnly));
+            while (!ef.atEnd()) {
+                const QString line = QString::fromUtf8(ef.readLine()).trimmed();
+                if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+                    continue;
+                const int eq = line.indexOf(QLatin1Char('='));
+                if (eq <= 0)
+                    continue;
+                QString val = line.mid(eq + 1).trimmed();
+                if ((val.startsWith(QLatin1Char('"')) && val.endsWith(QLatin1Char('"')))
+                    || (val.startsWith(QLatin1Char('\'')) && val.endsWith(QLatin1Char('\'')))) {
+                    val = val.mid(1, val.size() - 2);
+                }
+                env.insert(line.left(eq).trimmed(), val);
+            }
+        }
+
+        const QString synoUrl = env.value(QStringLiteral("SYNO_URL"));
+        const QString synoUser = env.value(QStringLiteral("SYNO_USER"));
+        const QString synoPass = env.value(QStringLiteral("SYNO_PASS"));
+        const QString synoDid = env.value(QStringLiteral("SYNO_DEVICE_ID"));
+        const QString synoDevName = env.value(QStringLiteral("SYNO_DEVICE_NAME"), QStringLiteral("omadrive"));
+        const QString testRoot = normalizeRemotePath(env.value(QStringLiteral("SYNO_TEST_PATH")));
+        QVERIFY(!synoUrl.isEmpty() && !synoUser.isEmpty() && !synoPass.isEmpty() && !testRoot.isEmpty());
+
+        SynologyClient client;
+        client.configure(synoUrl, synoUser, synoPass, true, {}, synoDid, synoDevName);
+
+        bool done = false;
+        client.connectServer({}, [&](bool ok, bool otpReq, const QString &err) {
+            QVERIFY2(!otpReq, "Expected unattended login via saved did");
+            QVERIFY2(ok, qPrintable(err));
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 45000);
+        QVERIFY(client.isConnected());
+        QVERIFY2(client.usesDriveApi(), "Expected native SYNO.SynologyDrive API on DSM 7.4");
+
+        struct LogoutGuard {
+            SynologyClient *c;
+            ~LogoutGuard() {
+                if (c && c->isConnected()) {
+                    QEventLoop loop;
+                    c->disconnectServer([&loop]() { loop.quit(); });
+                    QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+                    loop.exec();
+                }
+            }
+        } logoutGuard{&client};
+
+        // --- PHASE 1: Read-only verification against SYNO_TEST_PATH ---
+        done = false;
+        QList<RemoteItem> shares;
+        client.listShares([&](bool ok, const QList<RemoteItem> &items, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            shares = items;
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+        bool sawTestShare = false;
+        for (const RemoteItem &s : shares) {
+            if (s.path == testRoot)
+                sawTestShare = true;
+        }
+        QVERIFY2(sawTestShare, "Expected SYNO_TEST_PATH team folder in listShares");
+
+        QTemporaryDir p1Dir;
+        SyncStore p1Store(p1Dir.filePath("cfg"), p1Dir.filePath("cache"));
+        SyncTask p1Task;
+        p1Task.id = QStringLiteral("phase1_ro");
+        p1Task.name = QStringLiteral("Phase1RO");
+        p1Task.localPath = p1Dir.filePath("local");
+        p1Task.remotePath = testRoot;
+        p1Task.direction = SyncDirection::DownloadOnly;
+        p1Task.smartSync = false;
+        p1Task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+        SyncEngine p1Engine(&p1Store, &client);
+
+        // Dry-run must plan downloads without writing local files.
+        done = false;
+        SyncSummary drySum;
+        p1Engine.syncTask(p1Task, true, [&](bool ok, const SyncSummary &s, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            drySum = s;
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+        QVERIFY(drySum.downloaded >= 2);
+        QVERIFY(!QFile::exists(p1Dir.filePath("local/hello.txt")));
+
+        // Real read-only download into temp folder.
+        done = false;
+        p1Engine.syncTask(p1Task, false, [&](bool ok, const SyncSummary &, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 45000);
+        QVERIFY(QFile::exists(p1Dir.filePath("local/hello.txt")));
+        QVERIFY(QFile::exists(p1Dir.filePath("local/notes/test-note.md")));
+        const SyncManifest p1Manifest = p1Store.loadManifest(p1Task.id);
+        QVERIFY(!p1Manifest.value(QStringLiteral("hello.txt")).remoteFileId.isEmpty());
+        QVERIFY(!p1Manifest.value(QStringLiteral("hello.txt")).remoteHash.isEmpty());
+        QVERIFY(!p1Manifest.value(QStringLiteral("hello.txt")).contentSha256.isEmpty());
+
+        // --- PHASE 2: Write, conflict, dry-run, circuit breaker, Smart Sync strictly inside agent-test/ ---
+        const QString agentTestRemote = testRoot + QStringLiteral("/agent-test");
+        done = false;
+        client.createFolder(agentTestRemote, [&](bool ok, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+
+        // Always clean up agent-test/ on the NAS when done.
+        struct RemoteCleanupGuard {
+            SynologyClient *c;
+            QString path;
+            ~RemoteCleanupGuard() {
+                if (c && c->isConnected()) {
+                    QEventLoop loop;
+                    c->deletePath(path, false, [&loop](bool, const QString &) { loop.quit(); });
+                    QTimer::singleShot(15000, &loop, &QEventLoop::quit);
+                    loop.exec();
+                }
+            }
+        } cleanupGuard{&client, agentTestRemote};
+
+        QTemporaryDir p2Dir;
+        SyncStore p2Store(p2Dir.filePath("cfg"), p2Dir.filePath("cache"));
+        SyncTask p2Task;
+        p2Task.id = QStringLiteral("phase2_rw");
+        p2Task.name = QStringLiteral("Phase2RW");
+        p2Task.localPath = p2Dir.filePath("local");
+        p2Task.remotePath = agentTestRemote;
+        p2Task.direction = SyncDirection::TwoWay;
+        p2Task.conflictPolicy = ConflictPolicy::KeepBoth;
+        p2Task.smartSync = false;
+        p2Task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+        QVERIFY(write(p2Dir.filePath("local/a.txt"), "alpha-v1"));
+        QVERIFY(write(p2Dir.filePath("local/b.txt"), "bravo-v1"));
+        QVERIFY(write(p2Dir.filePath("local/c.txt"), "charlie-v1"));
+        QVERIFY(write(p2Dir.filePath("local/d.txt"), "delta-v1"));
+        QVERIFY(write(p2Dir.filePath("local/sub/nested.txt"), "nested-v1"));
+
+        SyncEngine p2Engine(&p2Store, &client);
+        QStringList p2Errors;
+        connect(&p2Engine, &SyncEngine::activityLogged, this, [&](const ActivityEvent &ev) {
+            if (ev.isError)
+                p2Errors.append(ev.relativePath + QStringLiteral(": ") + ev.detail);
+        });
+        done = false;
+        p2Engine.syncTask(p2Task, false, [&](bool ok, const SyncSummary &s, const QString &err) {
+            QVERIFY2(ok, qPrintable(err + QStringLiteral(" | ") + p2Errors.join(QStringLiteral("; "))));
+            QCOMPARE(s.uploaded, 6); // 1 dir + 5 files
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 60000);
+
+        // Same-size + identical-mtime edit on a.txt MUST upload cleanly!
+        const QDateTime aOrigMtime = QFileInfo(p2Dir.filePath("local/a.txt")).lastModified();
+        QVERIFY(write(p2Dir.filePath("local/a.txt"), "alpha-v2"));
+        {
+            QFile af(p2Dir.filePath("local/a.txt"));
+            QVERIFY(af.open(QIODevice::ReadWrite));
+            af.setFileTime(aOrigMtime, QFileDevice::FileModificationTime);
+        }
+        done = false;
+        p2Engine.syncTask(p2Task, false, [&](bool ok, const SyncSummary &s, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            QCOMPARE(s.uploaded, 1);
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 45000);
+
+        // Verify downloaded a.txt from NAS equals "alpha-v2".
+        QVERIFY(QDir().mkpath(p2Dir.filePath("verify")));
+        done = false;
+        client.downloadFile(agentTestRemote + QStringLiteral("/a.txt"), p2Dir.filePath("verify"), QStringLiteral("a.txt"),
+                            0, false, [&](const DownloadResult &res) {
+            QVERIFY2(res.ok, qPrintable(res.error));
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+        {
+            QFile vf(p2Dir.filePath("verify/a.txt"));
+            QVERIFY(vf.open(QIODevice::ReadOnly));
+            QCOMPARE(vf.readAll(), QByteArray("alpha-v2"));
+        }
+
+        // Deliberate conflict on b.txt: upload remote edit directly AND edit local copy!
+        QVERIFY(write(p2Dir.filePath("remote_staging/b.txt"), "bravo-remote-edit-v2"));
+        done = false;
+        client.uploadFile(p2Dir.filePath("remote_staging"), QStringLiteral("b.txt"),
+                          agentTestRemote + QStringLiteral("/b.txt"),
+                          QDateTime::currentSecsSinceEpoch() + 120,
+                          [&](const UploadResult &res) {
+            QVERIFY2(res.ok, qPrintable(res.error));
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+
+        QVERIFY(write(p2Dir.filePath("local/b.txt"), "bravo-local-edit-v2"));
+        done = false;
+        p2Engine.syncTask(p2Task, false, [&](bool ok, const SyncSummary &s, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            QCOMPARE(s.conflicts, 1);
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 45000);
+
+        {
+            QFile bf(p2Dir.filePath("local/b.txt"));
+            QVERIFY(bf.open(QIODevice::ReadOnly));
+            QCOMPARE(bf.readAll(), QByteArray("bravo-remote-edit-v2"));
+            const QStringList conflictFiles = QDir(p2Dir.filePath("local")).entryList({"b (conflict *).txt"});
+            QCOMPARE(conflictFiles.size(), 1);
+            QFile cf(p2Dir.filePath("local/" + conflictFiles.first()));
+            QVERIFY(cf.open(QIODevice::ReadOnly));
+            QCOMPARE(cf.readAll(), QByteArray("bravo-local-edit-v2"));
+        }
+
+        // Delete 3 local files (>25% of tracked files!) -> dry-run reports them, circuit breaker blocks real sync!
+        QFile::remove(p2Dir.filePath("local/a.txt"));
+        QFile::remove(p2Dir.filePath("local/c.txt"));
+        QFile::remove(p2Dir.filePath("local/d.txt"));
+
+        done = false;
+        drySum = SyncSummary{};
+        p2Engine.syncTask(p2Task, true, [&](bool ok, const SyncSummary &s, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            drySum = s;
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+        QCOMPARE(drySum.deletedRemote, 3);
+
+        bool breakerOk = true;
+        QString breakerErr;
+        done = false;
+        p2Engine.syncTask(p2Task, false, [&](bool ok, const SyncSummary &, const QString &err) {
+            breakerOk = ok;
+            breakerErr = err;
+            done = true;
+        }, /*allowMassDelete=*/false);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+        QVERIFY(!breakerOk);
+        QVERIFY(breakerErr.contains(QStringLiteral("circuit breaker"), Qt::CaseInsensitive));
+
+        // Override mass-delete circuit breaker -> deletes a.txt, c.txt, d.txt on NAS cleanly.
+        done = false;
+        p2Engine.syncTask(p2Task, false, [&](bool ok, const SyncSummary &s, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            QCOMPARE(s.deletedRemote, 3);
+            done = true;
+        }, /*allowMassDelete=*/true);
+        QTRY_VERIFY_WITH_TIMEOUT(done, 45000);
+
+        // Smart Sync hydrate + offload against live NAS!
+        QTemporaryDir smartDir;
+        SyncStore smartStore(smartDir.filePath("cfg"), smartDir.filePath("cache"));
+        SyncTask smartTask;
+        smartTask.id = QStringLiteral("phase2_smart");
+        smartTask.name = QStringLiteral("Phase2Smart");
+        smartTask.localPath = smartDir.filePath("local");
+        smartTask.remotePath = agentTestRemote;
+        smartTask.smartSync = true;
+        smartTask.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+        SyncEngine smartEngine(&smartStore, &client);
+        done = false;
+        smartEngine.syncTask(smartTask, false, [&](bool ok, const SyncSummary &s, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            QVERIFY(s.trackedOnline >= 2);
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+        QVERIFY(!QFile::exists(smartDir.filePath("local/b.txt")));
+
+        done = false;
+        smartEngine.hydrateFile(smartTask, QStringLiteral("b.txt"), [&](bool ok, const QString &p, const QString &err) {
+            QVERIFY2(ok, qPrintable(err));
+            QVERIFY(QFile::exists(p));
+            done = true;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 30000);
+
+        QString offloadErr;
+        QVERIFY2(smartEngine.offloadFile(smartTask, QStringLiteral("b.txt"), &offloadErr), qPrintable(offloadErr));
+        QVERIFY(!QFile::exists(smartDir.filePath("local/b.txt")));
     }
 
     void serviceManagerWritesUnitAndToggles() {

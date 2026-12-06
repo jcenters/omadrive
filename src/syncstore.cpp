@@ -204,6 +204,7 @@ QJsonObject ServerConfig::toJson() const {
     return {
         {QStringLiteral("host"), host},
         {QStringLiteral("username"), username},
+        {QStringLiteral("deviceName"), deviceName},
         {QStringLiteral("verifyTls"), verifyTls},
         {QStringLiteral("pinnedCertSha256"), pinnedCertSha256},
         {QStringLiteral("autoSync"), autoSync},
@@ -215,6 +216,9 @@ ServerConfig ServerConfig::fromJson(const QJsonObject &obj) {
     ServerConfig cfg;
     cfg.host = obj.value(QStringLiteral("host")).toString();
     cfg.username = obj.value(QStringLiteral("username")).toString();
+    cfg.deviceName = obj.value(QStringLiteral("deviceName")).toString(QStringLiteral("omadrive"));
+    if (cfg.deviceName.trimmed().isEmpty())
+        cfg.deviceName = QStringLiteral("omadrive");
     cfg.verifyTls = obj.value(QStringLiteral("verifyTls")).toBool(true);
     cfg.pinnedCertSha256 = obj.value(QStringLiteral("pinnedCertSha256")).toString().trimmed().toLower();
     cfg.autoSync = obj.value(QStringLiteral("autoSync")).toBool(true);
@@ -300,6 +304,10 @@ QJsonObject SyncEntry::toJson() const {
         {QStringLiteral("contentSha256"), contentSha256},
         {QStringLiteral("localInode"), static_cast<qint64>(localInode)},
         {QStringLiteral("localCtimeNs"), localCtimeNs},
+        {QStringLiteral("remoteFileId"), remoteFileId},
+        {QStringLiteral("remoteSyncId"), remoteSyncId},
+        {QStringLiteral("remoteVersionId"), remoteVersionId},
+        {QStringLiteral("remoteHash"), remoteHash},
     };
 }
 
@@ -315,6 +323,10 @@ SyncEntry SyncEntry::fromJson(const QString &relPath, const QJsonObject &obj) {
     entry.contentSha256 = obj.value(QStringLiteral("contentSha256")).toString().trimmed().toLower();
     entry.localInode = static_cast<quint64>(qMax<qint64>(0, obj.value(QStringLiteral("localInode")).toInteger(0)));
     entry.localCtimeNs = obj.value(QStringLiteral("localCtimeNs")).toInteger(0);
+    entry.remoteFileId = obj.value(QStringLiteral("remoteFileId")).toString();
+    entry.remoteSyncId = obj.value(QStringLiteral("remoteSyncId")).toInteger(0);
+    entry.remoteVersionId = obj.value(QStringLiteral("remoteVersionId")).toString();
+    entry.remoteHash = obj.value(QStringLiteral("remoteHash")).toString();
     return entry;
 }
 

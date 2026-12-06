@@ -5,7 +5,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QHttpMultiPart>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -17,6 +16,7 @@
 #include <QSaveFile>
 #include <QSslCertificate>
 #include <QSslConfiguration>
+#include <QTimer>
 #include <QUrlQuery>
 #include <cerrno>
 #include <cstring>
@@ -58,18 +58,58 @@ RemoteItem parseFileObject(const QJsonObject &obj) {
     return item;
 }
 
+RemoteItem parseDriveFileObject(const QJsonObject &obj, const QString &parentFolder) {
+    RemoteItem item;
+    item.name = obj.value(QStringLiteral("name")).toString();
+    const QString normParent = normalizeRemotePath(parentFolder);
+    if (!item.name.isEmpty() && !item.name.contains(QLatin1Char('/'))) {
+        item.path = normParent == QLatin1String("/") ? (QLatin1Char('/') + item.name)
+                                                     : (normParent + QLatin1Char('/') + item.name);
+    } else {
+        item.path = normalizeRemotePath(obj.value(QStringLiteral("display_path")).toString());
+    }
+    const QString type = obj.value(QStringLiteral("type")).toString();
+    item.isDir = (type == QLatin1String("dir") || type == QLatin1String("folder"));
+    item.size = item.isDir ? 0 : obj.value(QStringLiteral("size")).toInteger(0);
+    item.mtime = obj.value(QStringLiteral("modified_time")).toInteger(0);
+    if (item.mtime <= 0)
+        item.mtime = obj.value(QStringLiteral("change_time")).toInteger(0);
+    item.fileId = obj.value(QStringLiteral("file_id")).toString();
+    item.syncId = obj.value(QStringLiteral("sync_id")).toInteger(0);
+    item.versionId = obj.value(QStringLiteral("version_id")).toString();
+    item.remoteHash = obj.value(QStringLiteral("hash")).toString();
+    return item;
+}
+
+QString jsonString(const QString &value) {
+    return QString::fromUtf8(QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
+}
+
+QString jsonStringArray(const QStringList &values) {
+    QJsonArray arr;
+    for (const QString &v : values)
+        arr.append(v);
+    return QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+}
+
 QString certSha256(const QSslCertificate &cert) {
     if (cert.isNull())
         return {};
     return QString::fromLatin1(cert.digest(QCryptographicHash::Sha256).toHex()).toLower();
 }
 
-// Single-pass streaming QIODevice wrapper that hashes the exact bytes read for
-// multipart upload, eliminating any double-read race between hash and send.
-class HashingFileDevice : public QIODevice {
+// Single-pass streaming multipart/form-data QIODevice that emits exact
+// Title-Case Content-Disposition headers (required by Synology DSM 7.4's
+// case-sensitive multipart parser) and hashes the exact file bytes transmitted
+// over the wire in O(1) memory, eliminating any double-read race.
+class MultipartHashingDevice : public QIODevice {
 public:
-    explicit HashingFileDevice(int fd, qint64 totalSize, QObject *parent = nullptr)
-        : QIODevice(parent), m_size(totalSize), m_hasher(QCryptographicHash::Sha256) {
+    MultipartHashingDevice(int fd, qint64 fileSize, QByteArray prefix, QByteArray suffix, QObject *parent = nullptr)
+        : QIODevice(parent),
+          m_prefix(std::move(prefix)),
+          m_suffix(std::move(suffix)),
+          m_fileSize(fileSize),
+          m_hasher(QCryptographicHash::Sha256) {
         m_opened = m_file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle);
         if (m_opened)
             open(QIODevice::ReadOnly);
@@ -77,37 +117,74 @@ public:
 
     bool isValid() const { return m_opened; }
     bool isSequential() const override { return false; }
-    qint64 size() const override { return m_size; }
+    qint64 size() const override { return m_prefix.size() + m_fileSize + m_suffix.size(); }
+
     bool seek(qint64 pos) override {
-        if (!m_opened || !m_file.seek(pos))
+        if (!m_opened || pos < 0 || pos > size())
             return false;
+        m_offset = pos;
         if (pos == 0) {
             m_hasher.reset();
             m_bytesRead = 0;
+            if (!m_file.seek(0))
+                return false;
+        } else if (pos > m_prefix.size() && pos <= m_prefix.size() + m_fileSize) {
+            if (!m_file.seek(pos - m_prefix.size()))
+                return false;
         }
         return QIODevice::seek(pos);
     }
+
     qint64 bytesTransferred() const { return m_bytesRead; }
     QString sha256Hex() const { return QString::fromLatin1(m_hasher.result().toHex()).toLower(); }
 
 protected:
     qint64 readData(char *data, qint64 maxlen) override {
-        if (!m_opened)
-            return -1;
-        const qint64 n = m_file.read(data, maxlen);
-        if (n > 0) {
-            m_hasher.addData(QByteArrayView(data, n));
-            m_bytesRead += n;
+        if (!m_opened || maxlen <= 0)
+            return m_opened ? 0 : -1;
+
+        qint64 written = 0;
+        const qint64 prefixEnd = m_prefix.size();
+        const qint64 fileEnd = prefixEnd + m_fileSize;
+        const qint64 totalEnd = fileEnd + m_suffix.size();
+
+        if (m_offset < prefixEnd && written < maxlen) {
+            const qint64 take = qMin(maxlen - written, prefixEnd - m_offset);
+            std::memcpy(data + written, m_prefix.constData() + m_offset, static_cast<size_t>(take));
+            m_offset += take;
+            written += take;
         }
-        return n;
+        if (m_offset >= prefixEnd && m_offset < fileEnd && written < maxlen) {
+            const qint64 want = qMin(maxlen - written, fileEnd - m_offset);
+            const qint64 n = m_file.read(data + written, want);
+            if (n < 0)
+                return written > 0 ? written : -1;
+            if (n > 0) {
+                m_hasher.addData(QByteArrayView(data + written, n));
+                m_bytesRead += n;
+                m_offset += n;
+                written += n;
+            }
+        }
+        if (m_offset >= fileEnd && m_offset < totalEnd && written < maxlen) {
+            const qint64 sufOff = m_offset - fileEnd;
+            const qint64 take = qMin(maxlen - written, totalEnd - m_offset);
+            std::memcpy(data + written, m_suffix.constData() + sufOff, static_cast<size_t>(take));
+            m_offset += take;
+            written += take;
+        }
+        return written;
     }
 
     qint64 writeData(const char *, qint64) override { return -1; }
 
 private:
     QFile m_file;
+    QByteArray m_prefix;
+    QByteArray m_suffix;
     bool m_opened = false;
-    qint64 m_size = 0;
+    qint64 m_fileSize = 0;
+    qint64 m_offset = 0;
     qint64 m_bytesRead = 0;
     QCryptographicHash m_hasher;
 };
@@ -226,20 +303,28 @@ QString SynologyClient::describeErrorCode(int code, bool isAuth) {
 }
 
 void SynologyClient::configure(const QString &host, const QString &username, const QString &password,
-                               bool verifyTls, const QString &pinnedCertSha256) {
+                               bool verifyTls, const QString &pinnedCertSha256,
+                               const QString &deviceId, const QString &deviceName) {
     const QString normalized = normalizeHost(host);
+    const QString cleanUser = username.trimmed();
     const QString normPin = pinnedCertSha256.trimmed().toLower();
-    if (normalized != m_baseUrl || username.trimmed() != m_username
-        || verifyTls != m_verifyTls || normPin != m_pinnedCertSha256) {
+    const bool identityChanged = (normalized != m_baseUrl || cleanUser != m_username);
+    if (identityChanged || verifyTls != m_verifyTls || normPin != m_pinnedCertSha256) {
         m_sid.clear();
         m_synoToken.clear();
         m_apis.clear();
+        m_useDriveApi = false;
         m_nam.setCookieJar(new QNetworkCookieJar(&m_nam));
         m_nam.clearConnectionCache();
     }
     m_baseUrl = normalized;
-    m_username = username.trimmed();
+    m_username = cleanUser;
     m_password = password;
+    if (!deviceId.isEmpty())
+        m_deviceId = deviceId.trimmed();
+    else if (identityChanged)
+        m_deviceId.clear();
+    m_deviceName = deviceName.trimmed().isEmpty() ? QStringLiteral("omadrive") : deviceName.trimmed();
     m_verifyTls = verifyTls;
     m_pinnedCertSha256 = normPin;
     m_pendingCertSha256.clear();
@@ -299,8 +384,22 @@ void SynologyClient::clearSensitiveAuth() {
     m_synoToken.clear();
     m_password.fill(QChar('\0'));
     m_password.clear();
+    m_deviceId.fill(QChar('\0'));
+    m_deviceId.clear();
     m_nam.setCookieJar(new QNetworkCookieJar(&m_nam));
     m_nam.clearConnectionCache();
+}
+
+QNetworkReply *SynologyClient::postForm(const QUrl &url, const QList<QPair<QString, QString>> &fields, int timeoutMs) {
+    QUrlQuery body;
+    for (const auto &pair : fields)
+        body.addQueryItem(pair.first, pair.second);
+    QNetworkRequest req = makeRequest(url);
+    req.setTransferTimeout(timeoutMs);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded"));
+    QNetworkReply *reply = m_nam.post(req, body.toString(QUrl::FullyEncoded).toUtf8());
+    attachTlsPolicy(reply);
+    return reply;
 }
 
 QUrl SynologyClient::apiUrl(const QString &apiName, const QString &fallbackPath,
@@ -431,7 +530,10 @@ void SynologyClient::discoverApis(std::function<void(bool ok, const QString &err
     q.addQueryItem(QStringLiteral("version"), QStringLiteral("1"));
     q.addQueryItem(QStringLiteral("method"), QStringLiteral("query"));
     q.addQueryItem(QStringLiteral("query"),
-                   QStringLiteral("SYNO.API.Auth,SYNO.FileStation.List,SYNO.FileStation.Upload,"
+                   QStringLiteral("SYNO.API.Auth,"
+                                  "SYNO.SynologyDrive.TeamFolders,SYNO.SynologyDrive.Files,"
+                                  "SYNO.SynologyDrive.Revisions,SYNO.SynologyDrive.Tasks,"
+                                  "SYNO.FileStation.List,SYNO.FileStation.Upload,"
                                   "SYNO.FileStation.Download,SYNO.FileStation.CreateFolder,SYNO.FileStation.Delete"));
     url.setQuery(q);
 
@@ -464,6 +566,8 @@ void SynologyClient::discoverApis(std::function<void(bool ok, const QString &err
             if (isValidApiPath(info.path))
                 m_apis.insert(it.key(), info);
         }
+        m_useDriveApi = m_apis.contains(QStringLiteral("SYNO.SynologyDrive.Files"));
+        m_activeSession = m_useDriveApi ? QStringLiteral("SynologyDrive") : QStringLiteral("FileStation");
         if (callback)
             callback(true, {});
     });
@@ -476,7 +580,7 @@ void SynologyClient::performLogin(const QString &otpCode,
 
     const QString authPath = m_apis.contains(QStringLiteral("SYNO.API.Auth"))
         ? m_apis.value(QStringLiteral("SYNO.API.Auth")).path
-        : QStringLiteral("auth.cgi");
+        : QStringLiteral("entry.cgi");
     const int ver = apiVersion(QStringLiteral("SYNO.API.Auth"), 6);
 
     QUrl url(m_baseUrl + QStringLiteral("/webapi/") + authPath);
@@ -486,14 +590,21 @@ void SynologyClient::performLogin(const QString &otpCode,
     body.addQueryItem(QStringLiteral("method"), QStringLiteral("login"));
     body.addQueryItem(QStringLiteral("account"), m_username);
     body.addQueryItem(QStringLiteral("passwd"), m_password);
-    body.addQueryItem(QStringLiteral("session"), QStringLiteral("FileStation"));
+    body.addQueryItem(QStringLiteral("session"), m_activeSession);
     body.addQueryItem(QStringLiteral("format"), QStringLiteral("sid"));
     body.addQueryItem(QStringLiteral("enable_syno_token"), QStringLiteral("yes"));
-    if (!otpCode.trimmed().isEmpty())
+    const QString devName = m_deviceName.isEmpty() ? QStringLiteral("omadrive") : m_deviceName;
+    if (!otpCode.trimmed().isEmpty()) {
         body.addQueryItem(QStringLiteral("otp_code"), otpCode.trimmed());
+        body.addQueryItem(QStringLiteral("enable_device_token"), QStringLiteral("yes"));
+        body.addQueryItem(QStringLiteral("device_name"), devName);
+    } else if (!m_deviceId.isEmpty()) {
+        body.addQueryItem(QStringLiteral("device_id"), m_deviceId);
+        body.addQueryItem(QStringLiteral("device_name"), devName);
+    }
 
     QNetworkRequest req(url);
-    req.setTransferTimeout(30000);
+    req.setTransferTimeout(45000);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded"));
 
@@ -522,6 +633,9 @@ void SynologyClient::performLogin(const QString &otpCode,
         const QJsonObject data = root.value(QStringLiteral("data")).toObject();
         m_sid = data.value(QStringLiteral("sid")).toString();
         m_synoToken = data.value(QStringLiteral("synotoken")).toString();
+        const QString did = data.value(QStringLiteral("did")).toString();
+        if (!did.isEmpty())
+            m_deviceId = did;
         if (m_sid.isEmpty()) {
             if (callback)
                 callback(false, false, tr("DSM did not return a session token."));
@@ -540,17 +654,15 @@ void SynologyClient::disconnectServer(std::function<void()> callback) {
         return;
     }
 
-    const QUrl url = apiUrl(QStringLiteral("SYNO.API.Auth"), QStringLiteral("auth.cgi"), {
+    const QUrl url = apiUrl(QStringLiteral("SYNO.API.Auth"), QStringLiteral("entry.cgi"), {});
+    const QList<QPair<QString, QString>> fields{
         {QStringLiteral("api"), QStringLiteral("SYNO.API.Auth")},
         {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.API.Auth"), 6))},
         {QStringLiteral("method"), QStringLiteral("logout")},
-        {QStringLiteral("session"), QStringLiteral("FileStation")},
-    });
-
-    QNetworkRequest req = makeRequest(url);
+        {QStringLiteral("session"), m_activeSession},
+    };
+    QNetworkReply *reply = postForm(url, fields, 15000);
     clearSensitiveAuth();
-    QNetworkReply *reply = m_nam.get(req);
-    attachTlsPolicy(reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
         reply->deleteLater();
         m_nam.setCookieJar(new QNetworkCookieJar(&m_nam));
@@ -560,6 +672,53 @@ void SynologyClient::disconnectServer(std::function<void()> callback) {
 }
 
 void SynologyClient::listShares(std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) {
+    if (m_useDriveApi) {
+        const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.TeamFolders"), QStringLiteral("entry.cgi"), {});
+        QNetworkReply *reply = postForm(url, {
+            {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.TeamFolders")},
+            {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.TeamFolders"), 1))},
+            {QStringLiteral("method"), QStringLiteral("list")},
+        });
+        connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError) {
+                if (callback)
+                    callback(false, {}, formatNetworkError(reply));
+                return;
+            }
+            const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+            if (!root.value(QStringLiteral("success")).toBool()) {
+                const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+                if (callback)
+                    callback(false, {}, describeErrorCode(code, false));
+                return;
+            }
+            QList<RemoteItem> items;
+            RemoteItem myDrive;
+            myDrive.name = QStringLiteral("My Drive");
+            myDrive.path = QStringLiteral("/mydrive");
+            myDrive.isDir = true;
+            items.append(myDrive);
+
+            const QJsonArray arr = root.value(QStringLiteral("data")).toObject().value(QStringLiteral("items")).toArray();
+            for (const QJsonValue &val : arr) {
+                const QJsonObject obj = val.toObject();
+                const QString name = obj.value(QStringLiteral("name")).toString();
+                if (name.isEmpty() || name.contains(QLatin1Char('/')))
+                    continue;
+                RemoteItem item;
+                item.name = name;
+                item.path = QStringLiteral("/team-folders/") + name;
+                item.isDir = true;
+                item.fileId = obj.value(QStringLiteral("file_id")).toString();
+                items.append(item);
+            }
+            if (callback)
+                callback(true, items, {});
+        });
+        return;
+    }
+
     const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.List"), QStringLiteral("entry.cgi"), {
         {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.List")},
         {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.List"), 2))},
@@ -609,18 +768,31 @@ void SynologyClient::listFolder(const QString &remotePath,
 
 void SynologyClient::listFolderPage(const QString &remotePath, int offset, QList<RemoteItem> accumulated, bool retried,
                                     std::function<void(bool ok, const QList<RemoteItem> &items, const QString &error)> callback) {
-    const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.List"), QStringLiteral("entry.cgi"), {
-        {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.List")},
-        {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.List"), 2))},
-        {QStringLiteral("method"), QStringLiteral("list")},
-        {QStringLiteral("folder_path"), remotePath},
-        {QStringLiteral("offset"), QString::number(offset)},
-        {QStringLiteral("limit"), QStringLiteral("500")},
-        {QStringLiteral("additional"), QStringLiteral("[\"size\",\"time\"]")},
-    });
+    QNetworkReply *reply = nullptr;
+    if (m_useDriveApi) {
+        const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {});
+        reply = postForm(url, {
+            {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.Files")},
+            {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.Files"), 2))},
+            {QStringLiteral("method"), QStringLiteral("list")},
+            {QStringLiteral("path"), jsonString(remotePath)},
+            {QStringLiteral("offset"), QString::number(offset)},
+            {QStringLiteral("limit"), QStringLiteral("500")},
+        });
+    } else {
+        const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.List"), QStringLiteral("entry.cgi"), {
+            {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.List")},
+            {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.List"), 2))},
+            {QStringLiteral("method"), QStringLiteral("list")},
+            {QStringLiteral("folder_path"), remotePath},
+            {QStringLiteral("offset"), QString::number(offset)},
+            {QStringLiteral("limit"), QStringLiteral("500")},
+            {QStringLiteral("additional"), QStringLiteral("[\"size\",\"time\"]")},
+        });
+        reply = m_nam.get(makeRequest(url));
+        attachTlsPolicy(reply);
+    }
 
-    QNetworkReply *reply = m_nam.get(makeRequest(url));
-    attachTlsPolicy(reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply, remotePath, offset, accumulated, retried, callback]() mutable {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
@@ -649,10 +821,13 @@ void SynologyClient::listFolderPage(const QString &remotePath, int offset, QList
         }
 
         const QJsonObject data = root.value(QStringLiteral("data")).toObject();
-        const QJsonArray files = data.value(QStringLiteral("files")).toArray();
+        const QJsonArray files = m_useDriveApi ? data.value(QStringLiteral("items")).toArray()
+                                               : data.value(QStringLiteral("files")).toArray();
         const int total = data.value(QStringLiteral("total")).toInt(static_cast<int>(files.size()));
-        for (const QJsonValue &v : files)
-            accumulated.append(parseFileObject(v.toObject()));
+        for (const QJsonValue &v : files) {
+            accumulated.append(m_useDriveApi ? parseDriveFileObject(v.toObject(), remotePath)
+                                             : parseFileObject(v.toObject()));
+        }
 
         if (offset + files.size() < total) {
             if (files.isEmpty()) {
@@ -722,6 +897,10 @@ void SynologyClient::listTreeStep(const QString &rootRemote, const QStringList &
             entry.size = item.isDir ? 0 : item.size;
             entry.remoteMtime = item.mtime;
             entry.state = HydrationState::Online;
+            entry.remoteFileId = item.fileId;
+            entry.remoteSyncId = item.syncId;
+            entry.remoteVersionId = item.versionId;
+            entry.remoteHash = item.remoteHash;
             accumulated.insert(rel, entry);
 
             if (item.isDir && !visitedDirs.contains(item.path)) {
@@ -736,20 +915,31 @@ void SynologyClient::listTreeStep(const QString &rootRemote, const QStringList &
 
 void SynologyClient::createFolder(const QString &remotePath, std::function<void(bool ok, const QString &error)> callback) {
     const QString norm = normalizeRemotePath(remotePath);
-    const QString parent = parentRemotePath(norm);
-    const QString name = baseRemoteName(norm);
-
-    const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.CreateFolder"), QStringLiteral("entry.cgi"), {
-        {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.CreateFolder")},
-        {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.CreateFolder"), 2))},
-        {QStringLiteral("method"), QStringLiteral("create")},
-        {QStringLiteral("folder_path"), parent},
-        {QStringLiteral("name"), name},
-        {QStringLiteral("force_parent"), QStringLiteral("true")},
-    });
-
-    QNetworkReply *reply = m_nam.get(makeRequest(url));
-    attachTlsPolicy(reply);
+    QNetworkReply *reply = nullptr;
+    if (m_useDriveApi) {
+        const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {});
+        reply = postForm(url, {
+            {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.Files")},
+            {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.Files"), 2))},
+            {QStringLiteral("method"), QStringLiteral("create")},
+            {QStringLiteral("type"), jsonString(QStringLiteral("folder"))},
+            {QStringLiteral("path"), jsonString(norm)},
+            {QStringLiteral("conflict_action"), jsonString(QStringLiteral("version"))},
+        });
+    } else {
+        const QString parent = parentRemotePath(norm);
+        const QString name = baseRemoteName(norm);
+        const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.CreateFolder"), QStringLiteral("entry.cgi"), {
+            {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.CreateFolder")},
+            {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.CreateFolder"), 2))},
+            {QStringLiteral("method"), QStringLiteral("create")},
+            {QStringLiteral("folder_path"), parent},
+            {QStringLiteral("name"), name},
+            {QStringLiteral("force_parent"), QStringLiteral("true")},
+        });
+        reply = m_nam.get(makeRequest(url));
+        attachTlsPolicy(reply);
+    }
     connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
@@ -788,9 +978,65 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
         return;
     }
 
-    // Stream directly through HashingFileDevice so the recorded SHA-256 and
-    // size come from the exact single pass transmitted over the wire.
-    auto *hashingDevice = new HashingFileDevice(fd, static_cast<qint64>(st.st_size));
+    const QString norm = normalizeRemotePath(remotePath);
+    const QString destDir = parentRemotePath(norm);
+    const QString fileName = baseRemoteName(norm);
+    const QByteArray boundary = QByteArray("----Omadrive")
+        + QByteArray::number(QRandomGenerator::global()->generate64(), 16)
+        + QByteArray::number(QRandomGenerator::global()->generate64(), 16);
+
+    QByteArray prefix;
+    auto addField = [&prefix, &boundary](const QString &name, const QString &value) {
+        prefix.append("--");
+        prefix.append(boundary);
+        prefix.append("\r\nContent-Disposition: form-data; name=\"");
+        prefix.append(name.toUtf8());
+        prefix.append("\"\r\n\r\n");
+        prefix.append(value.toUtf8());
+        prefix.append("\r\n");
+    };
+
+    QUrl url;
+    if (m_useDriveApi) {
+        const int ver = apiVersion(QStringLiteral("SYNO.SynologyDrive.Files"), 2);
+        addField(QStringLiteral("type"), QStringLiteral("file"));
+        addField(QStringLiteral("path"), norm);
+        addField(QStringLiteral("conflict_action"), QStringLiteral("version"));
+        if (localMtimeSecs > 0)
+            addField(QStringLiteral("mtime"), QString::number(localMtimeSecs));
+
+        url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {
+            {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.Files")},
+            {QStringLiteral("version"), QString::number(ver)},
+            {QStringLiteral("method"), QStringLiteral("upload")},
+        });
+    } else {
+        const int ver = apiVersion(QStringLiteral("SYNO.FileStation.Upload"), 2);
+        addField(QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Upload"));
+        addField(QStringLiteral("version"), QString::number(ver));
+        addField(QStringLiteral("method"), QStringLiteral("upload"));
+        addField(QStringLiteral("path"), destDir);
+        addField(QStringLiteral("create_parents"), QStringLiteral("true"));
+        addField(QStringLiteral("overwrite"), QStringLiteral("true"));
+        if (localMtimeSecs > 0)
+            addField(QStringLiteral("mtime"), QString::number(localMtimeSecs * 1000));
+
+        url = apiUrl(QStringLiteral("SYNO.FileStation.Upload"), QStringLiteral("entry.cgi"), {
+            {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Upload")},
+            {QStringLiteral("version"), QString::number(ver)},
+            {QStringLiteral("method"), QStringLiteral("upload")},
+        });
+    }
+
+    // File part must come last per Synology upload specification.
+    prefix.append("--");
+    prefix.append(boundary);
+    prefix.append("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
+    prefix.append(sanitizeHeaderFilename(fileName).toUtf8());
+    prefix.append("\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+    const QByteArray suffix = QByteArray("\r\n--") + boundary + QByteArray("--\r\n");
+
+    auto *hashingDevice = new MultipartHashingDevice(fd, static_cast<qint64>(st.st_size), std::move(prefix), suffix);
     if (!hashingDevice->isValid()) {
         delete hashingDevice;
         if (callback)
@@ -798,48 +1044,12 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
         return;
     }
 
-    const QString norm = normalizeRemotePath(remotePath);
-    const QString destDir = parentRemotePath(norm);
-    const QString fileName = baseRemoteName(norm);
-
-    auto *multiPart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
-    auto addField = [multiPart](const QString &name, const QString &value) {
-        QHttpPart part;
-        part.setHeader(QNetworkRequest::ContentDispositionHeader,
-                       QStringLiteral("form-data; name=\"%1\"").arg(name));
-        part.setBody(value.toUtf8());
-        multiPart->append(part);
-    };
-
-    const int ver = apiVersion(QStringLiteral("SYNO.FileStation.Upload"), 2);
-    addField(QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Upload"));
-    addField(QStringLiteral("version"), QString::number(ver));
-    addField(QStringLiteral("method"), QStringLiteral("upload"));
-    addField(QStringLiteral("path"), destDir);
-    addField(QStringLiteral("create_parents"), QStringLiteral("true"));
-    addField(QStringLiteral("overwrite"), QStringLiteral("true"));
-    if (localMtimeSecs > 0)
-        addField(QStringLiteral("mtime"), QString::number(localMtimeSecs * 1000));
-
-    // File part must come last per Synology FileStation Upload specification.
-    QHttpPart filePart;
-    filePart.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/octet-stream"));
-    filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
-                       QStringLiteral("form-data; name=\"file\"; filename=\"%1\"").arg(sanitizeHeaderFilename(fileName)));
-    hashingDevice->setParent(multiPart);
-    filePart.setBodyDevice(hashingDevice);
-    multiPart->append(filePart);
-
-    const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Upload"), QStringLiteral("entry.cgi"), {
-        {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Upload")},
-        {QStringLiteral("version"), QString::number(ver)},
-        {QStringLiteral("method"), QStringLiteral("upload")},
-    });
-
     QNetworkRequest req = makeRequest(url);
+    req.setRawHeader("Content-Type", QByteArray("multipart/form-data; boundary=") + boundary);
+    req.setHeader(QNetworkRequest::ContentLengthHeader, hashingDevice->size());
     req.setTransferTimeout(300000);
-    QNetworkReply *reply = m_nam.post(req, multiPart);
-    multiPart->setParent(reply);
+    QNetworkReply *reply = m_nam.post(req, hashingDevice);
+    hashingDevice->setParent(reply);
     attachTlsPolicy(reply);
 
     connect(reply, &QNetworkReply::finished, this, [this, reply, hashingDevice, localMtimeSecs, callback]() {
@@ -848,19 +1058,27 @@ void SynologyClient::uploadFile(const QString &localRootPath, const QString &rel
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
-                callback({false, 0, 0, {}, tr("Upload failed: %1").arg(formatNetworkError(reply))});
+                callback({false, 0, 0, {}, tr("Upload failed: %1").arg(formatNetworkError(reply)), {}, 0, {}, {}});
             return;
         }
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
             if (callback)
-                callback({false, 0, 0, {}, describeErrorCode(code, false)});
+                callback({false, 0, 0, {}, describeErrorCode(code, false), {}, 0, {}, {}});
             return;
         }
-        const qint64 remoteMtime = localMtimeSecs > 0 ? localMtimeSecs : QDateTime::currentSecsSinceEpoch();
-        if (callback)
-            callback({true, remoteMtime, sentSize, sentSha, {}});
+        const QJsonObject data = root.value(QStringLiteral("data")).toObject();
+        qint64 remoteMtime = data.value(QStringLiteral("modified_time")).toInteger(0);
+        if (remoteMtime <= 0)
+            remoteMtime = localMtimeSecs > 0 ? localMtimeSecs : QDateTime::currentSecsSinceEpoch();
+        if (callback) {
+            callback({true, remoteMtime, sentSize, sentSha, {},
+                      data.value(QStringLiteral("file_id")).toString(),
+                      data.value(QStringLiteral("sync_id")).toInteger(0),
+                      data.value(QStringLiteral("version_id")).toString(),
+                      data.value(QStringLiteral("hash")).toString()});
+        }
     });
 }
 
@@ -931,18 +1149,29 @@ void SynologyClient::downloadFile(const QString &remotePath, const QString &loca
     st->tmpName = tmpName;
     st->leafUtf8 = leafUtf8;
 
-    const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Download"), QStringLiteral("entry.cgi"), {
-        {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Download")},
-        {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.Download"), 2))},
-        {QStringLiteral("method"), QStringLiteral("download")},
-        {QStringLiteral("path"), normalizeRemotePath(remotePath)},
-        {QStringLiteral("mode"), QStringLiteral("download")},
-    });
-
-    QNetworkRequest req = makeRequest(url);
-    req.setTransferTimeout(300000);
-    QNetworkReply *reply = m_nam.get(req);
-    attachTlsPolicy(reply);
+    QNetworkReply *reply = nullptr;
+    if (m_useDriveApi) {
+        const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {});
+        reply = postForm(url, {
+            {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.Files")},
+            {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.Files"), 2))},
+            {QStringLiteral("method"), QStringLiteral("download")},
+            {QStringLiteral("files"), jsonStringArray({normalizeRemotePath(remotePath)})},
+            {QStringLiteral("force_download"), QStringLiteral("true")},
+        }, 300000);
+    } else {
+        const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Download"), QStringLiteral("entry.cgi"), {
+            {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Download")},
+            {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.Download"), 2))},
+            {QStringLiteral("method"), QStringLiteral("download")},
+            {QStringLiteral("path"), normalizeRemotePath(remotePath)},
+            {QStringLiteral("mode"), QStringLiteral("download")},
+        });
+        QNetworkRequest req = makeRequest(url);
+        req.setTransferTimeout(300000);
+        reply = m_nam.get(req);
+        attachTlsPolicy(reply);
+    }
 
     auto checkHeaders = [reply, st]() {
         if (st->headerChecked)
@@ -1092,16 +1321,27 @@ void SynologyClient::deletePath(const QString &remotePath, bool isDir,
 }
 
 void SynologyClient::sendDeleteRequest(const QString &remotePath, std::function<void(bool ok, const QString &error)> callback) {
-    const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Delete"), QStringLiteral("entry.cgi"), {
-        {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Delete")},
-        {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.Delete"), 2))},
-        {QStringLiteral("method"), QStringLiteral("delete")},
-        {QStringLiteral("path"), normalizeRemotePath(remotePath)},
-        {QStringLiteral("recursive"), QStringLiteral("false")},
-    });
+    QNetworkReply *reply = nullptr;
+    if (m_useDriveApi) {
+        const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Files"), QStringLiteral("entry.cgi"), {});
+        reply = postForm(url, {
+            {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.Files")},
+            {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.Files"), 2))},
+            {QStringLiteral("method"), QStringLiteral("delete")},
+            {QStringLiteral("files"), jsonStringArray({normalizeRemotePath(remotePath)})},
+        });
+    } else {
+        const QUrl url = apiUrl(QStringLiteral("SYNO.FileStation.Delete"), QStringLiteral("entry.cgi"), {
+            {QStringLiteral("api"), QStringLiteral("SYNO.FileStation.Delete")},
+            {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.FileStation.Delete"), 2))},
+            {QStringLiteral("method"), QStringLiteral("delete")},
+            {QStringLiteral("path"), normalizeRemotePath(remotePath)},
+            {QStringLiteral("recursive"), QStringLiteral("false")},
+        });
+        reply = m_nam.get(makeRequest(url));
+        attachTlsPolicy(reply);
+    }
 
-    QNetworkReply *reply = m_nam.get(makeRequest(url));
-    attachTlsPolicy(reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
@@ -1112,15 +1352,56 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, std::function<
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
         if (!root.value(QStringLiteral("success")).toBool()) {
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
-            // Only 408 means the path is already gone on the NAS; 900 is a
-            // real deletion failure and must never be treated as success.
-            if (code == 408) {
+            // 408 (FileStation) / 1002 (Drive) mean the path is already gone on
+            // the NAS; 900 and other errors are real deletion failures.
+            if (code == 408 || (m_useDriveApi && code == 1002)) {
                 if (callback)
                     callback(true, {});
                 return;
             }
             if (callback)
                 callback(false, describeErrorCode(code, false));
+            return;
+        }
+        const QString asyncTaskId = root.value(QStringLiteral("data")).toObject().value(QStringLiteral("async_task_id")).toString();
+        if (m_useDriveApi && !asyncTaskId.isEmpty() && m_apis.contains(QStringLiteral("SYNO.SynologyDrive.Tasks"))) {
+            waitForDriveTask(asyncTaskId, 20, callback);
+            return;
+        }
+        if (callback)
+            callback(true, {});
+    });
+}
+
+void SynologyClient::waitForDriveTask(const QString &taskId, int remainingAttempts,
+                                      std::function<void(bool ok, const QString &error)> callback) {
+    if (remainingAttempts <= 0) {
+        if (callback)
+            callback(true, {});
+        return;
+    }
+    const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Tasks"), QStringLiteral("entry.cgi"), {});
+    QNetworkReply *reply = postForm(url, {
+        {QStringLiteral("api"), QStringLiteral("SYNO.SynologyDrive.Tasks")},
+        {QStringLiteral("version"), QString::number(apiVersion(QStringLiteral("SYNO.SynologyDrive.Tasks"), 1))},
+        {QStringLiteral("method"), QStringLiteral("status")},
+        {QStringLiteral("task_id"), jsonString(taskId)},
+    }, 15000);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, taskId, remainingAttempts, callback]() {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            if (callback)
+                callback(true, {});
+            return;
+        }
+        const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+        const QJsonObject data = root.value(QStringLiteral("data")).toObject();
+        const bool hasMore = data.value(QStringLiteral("has_more")).toBool(false);
+        const QString status = data.value(QStringLiteral("status")).toString();
+        if (hasMore || status == QLatin1String("in_progress") || status == QLatin1String("running")) {
+            QTimer::singleShot(150, this, [this, taskId, remainingAttempts, callback]() {
+                waitForDriveTask(taskId, remainingAttempts - 1, callback);
+            });
             return;
         }
         if (callback)

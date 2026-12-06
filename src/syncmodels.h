@@ -28,6 +28,7 @@ enum class HydrationState {
 struct ServerConfig {
     QString host;
     QString username;
+    QString deviceName = QStringLiteral("omadrive");
     bool verifyTls = true;
     QString pinnedCertSha256;
     bool autoSync = true;
@@ -68,9 +69,13 @@ struct SyncEntry {
     qint64 remoteMtime = 0;
     HydrationState state = HydrationState::Hydrated;
     qint64 lastAccessedAt = 0;
-    QString contentSha256;
+    QString contentSha256 = {};
     quint64 localInode = 0;
     qint64 localCtimeNs = 0;
+    QString remoteFileId = {};
+    qint64 remoteSyncId = 0;
+    QString remoteVersionId = {};
+    QString remoteHash = {};
 
     QJsonObject toJson() const;
     static SyncEntry fromJson(const QString &relPath, const QJsonObject &obj);
@@ -120,6 +125,10 @@ struct RemoteItem {
     bool isDir = false;
     qint64 size = 0;
     qint64 mtime = 0;
+    QString fileId = {};
+    qint64 syncId = 0;
+    QString versionId = {};
+    QString remoteHash = {};
 };
 
 struct SyncStats {

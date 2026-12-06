@@ -179,22 +179,31 @@ void Backend::connectStoredCredentials(std::function<void(bool ok, const QString
                 callback(false, tr("Enter your NAS password to reconnect."));
             return;
         }
-        m_client->configure(m_server.host, m_server.username, password, m_server.verifyTls, m_server.pinnedCertSha256);
-        m_client->connectServer({}, [this, callback](bool ok, bool otpReq, const QString &err) {
-            m_connecting = false;
-            m_otpRequired = otpReq;
-            m_connectionError = ok ? QString() : err;
-            if (ok && !m_server.verifyTls && !m_client->pinnedCertSha256().isEmpty()
-                && m_server.pinnedCertSha256 != m_client->pinnedCertSha256()) {
-                m_server.pinnedCertSha256 = m_client->pinnedCertSha256();
-                saveState();
-            }
-            emit connectionChanged();
-            updateRemoteTimer();
-            if (ok)
-                reconcileMounts();
-            if (callback)
-                callback(ok, err);
+        m_credentials->loadPassword(m_server.host, QStringLiteral("did:") + m_server.username,
+                                    [this, password, callback](const QString &deviceId, const QString &) {
+            const QString effDid = !deviceId.isEmpty() ? deviceId : qEnvironmentVariable("SYNO_DEVICE_ID");
+            const QString effDevName = !m_server.deviceName.isEmpty()
+                ? m_server.deviceName
+                : (qEnvironmentVariable("SYNO_DEVICE_NAME").isEmpty() ? QStringLiteral("omadrive")
+                                                                      : qEnvironmentVariable("SYNO_DEVICE_NAME"));
+            m_client->configure(m_server.host, m_server.username, password, m_server.verifyTls,
+                                m_server.pinnedCertSha256, effDid, effDevName);
+            m_client->connectServer({}, [this, callback](bool ok, bool otpReq, const QString &err) {
+                m_connecting = false;
+                m_otpRequired = otpReq;
+                m_connectionError = ok ? QString() : err;
+                if (ok && !m_server.verifyTls && !m_client->pinnedCertSha256().isEmpty()
+                    && m_server.pinnedCertSha256 != m_client->pinnedCertSha256()) {
+                    m_server.pinnedCertSha256 = m_client->pinnedCertSha256();
+                    saveState();
+                }
+                emit connectionChanged();
+                updateRemoteTimer();
+                if (ok)
+                    reconcileMounts();
+                if (callback)
+                    callback(ok, err);
+            });
         });
     });
 }
@@ -250,75 +259,83 @@ void Backend::connectNas(const QString &host, const QString &username, const QSt
                 effectivePin = m_server.pinnedCertSha256;
         }
 
-        m_client->configure(normHost, user, pw, verifyTls, effectivePin);
-        m_client->connectServer(otpCode, [this, normHost, user, pw, verifyTls, effectivePin](bool ok, bool otpReq, const QString &err) mutable {
-            m_connecting = false;
-            m_otpRequired = otpReq;
-            if (!ok) {
-                const QString pending = m_client->pendingCertSha256();
-                if (!pending.isEmpty()) {
-                    m_pendingCertSha256 = pending;
-                    m_pendingCertHost = normHost;
+        const QString devName = !m_server.deviceName.isEmpty() ? m_server.deviceName : QStringLiteral("omadrive");
+        m_credentials->loadPassword(normHost, QStringLiteral("did:") + user,
+                                    [this, normHost, user, pw, otpCode, verifyTls, effectivePin, devName](const QString &storedDid, const QString &) mutable {
+            m_client->configure(normHost, user, pw, verifyTls, effectivePin, storedDid, devName);
+            m_client->connectServer(otpCode, [this, normHost, user, pw, verifyTls, effectivePin, storedDid](bool ok, bool otpReq, const QString &err) mutable {
+                m_connecting = false;
+                m_otpRequired = otpReq;
+                if (!ok) {
+                    const QString pending = m_client->pendingCertSha256();
+                    if (!pending.isEmpty()) {
+                        m_pendingCertSha256 = pending;
+                        m_pendingCertHost = normHost;
+                    }
+                    pw.fill(QChar('\0'));
+                    m_connectionError = err;
+                    emit connectionChanged();
+                    emit connectFinished(false);
+                    return;
+                }
+
+                const QString prevHost = SynologyClient::normalizeHost(m_server.host);
+                const bool identityChanged = !m_server.host.isEmpty()
+                    && (prevHost != normHost || m_server.username != user);
+
+                m_server.host = normHost;
+                m_server.username = user;
+                m_server.verifyTls = verifyTls;
+                m_server.pinnedCertSha256 = verifyTls ? QString() : (!effectivePin.isEmpty() ? effectivePin : m_client->pinnedCertSha256());
+                m_pendingCertSha256.clear();
+                m_pendingCertHost.clear();
+
+                QStringList rescuedPaths;
+                if (identityChanged && !m_tasks.isEmpty()) {
+                    // Changing NAS or DSM account must never apply old baselines to
+                    // the new server: pause existing tasks and retire stale history
+                    // while preserving any unuploaded FUSE cache files.
+                    m_mount->unmountAll();
+                    m_syncQueue.clear();
+                    for (SyncTask &t : m_tasks) {
+                        const SyncManifest oldManifest = m_store.loadManifest(t.id);
+                        const QString rescued = m_store.retireTaskCache(t.id, oldManifest);
+                        if (!rescued.isEmpty())
+                            rescuedPaths.append(rescued);
+                        m_store.removeManifest(t.id);
+                        t.paused = true;
+                        t.lastStatus = QStringLiteral("paused");
+                    }
+                    m_engine->watchTasks(m_tasks);
+                    rebuildTasksVariant();
+                    rebuildSelectedFiles();
+                }
+
+                saveState();
+
+                m_credentials->savePassword(normHost, user, pw, [this](bool saved, const QString &saveErr) {
+                    if (!saved && !saveErr.isEmpty())
+                        setError(saveErr);
+                });
+                const QString newDid = m_client->deviceId();
+                if (!newDid.isEmpty() && newDid != storedDid) {
+                    m_credentials->savePassword(normHost, QStringLiteral("did:") + user, newDid, nullptr);
                 }
                 pw.fill(QChar('\0'));
-                m_connectionError = err;
+                m_connectionError.clear();
                 emit connectionChanged();
-                emit connectFinished(false);
-                return;
-            }
-
-            const QString prevHost = SynologyClient::normalizeHost(m_server.host);
-            const bool identityChanged = !m_server.host.isEmpty()
-                && (prevHost != normHost || m_server.username != user);
-
-            m_server.host = normHost;
-            m_server.username = user;
-            m_server.verifyTls = verifyTls;
-            m_server.pinnedCertSha256 = verifyTls ? QString() : (!effectivePin.isEmpty() ? effectivePin : m_client->pinnedCertSha256());
-            m_pendingCertSha256.clear();
-            m_pendingCertHost.clear();
-
-            QStringList rescuedPaths;
-            if (identityChanged && !m_tasks.isEmpty()) {
-                // Changing NAS or DSM account must never apply old baselines to
-                // the new server: pause existing tasks and retire stale history
-                // while preserving any unuploaded FUSE cache files.
-                m_mount->unmountAll();
-                m_syncQueue.clear();
-                for (SyncTask &t : m_tasks) {
-                    const SyncManifest oldManifest = m_store.loadManifest(t.id);
-                    const QString rescued = m_store.retireTaskCache(t.id, oldManifest);
-                    if (!rescued.isEmpty())
-                        rescuedPaths.append(rescued);
-                    m_store.removeManifest(t.id);
-                    t.paused = true;
-                    t.lastStatus = QStringLiteral("paused");
+                if (identityChanged) {
+                    setNotice(!rescuedPaths.isEmpty()
+                                  ? tr("Connected to %1. Existing sync folders were paused and unuploaded cache files were preserved in %2.")
+                                        .arg(normHost, rescuedPaths.first())
+                                  : tr("Connected to %1. Existing sync folders were paused with a fresh baseline.").arg(normHost));
+                } else {
+                    setNotice(tr("Connected to %1").arg(normHost));
                 }
-                m_engine->watchTasks(m_tasks);
-                rebuildTasksVariant();
-                rebuildSelectedFiles();
-            }
-
-            saveState();
-
-            m_credentials->savePassword(normHost, user, pw, [this](bool saved, const QString &saveErr) {
-                if (!saved && !saveErr.isEmpty())
-                    setError(saveErr);
+                reconcileMounts();
+                updateRemoteTimer();
+                emit connectFinished(true);
             });
-            pw.fill(QChar('\0'));
-            m_connectionError.clear();
-            emit connectionChanged();
-            if (identityChanged) {
-                setNotice(!rescuedPaths.isEmpty()
-                              ? tr("Connected to %1. Existing sync folders were paused and unuploaded cache files were preserved in %2.")
-                                    .arg(normHost, rescuedPaths.first())
-                              : tr("Connected to %1. Existing sync folders were paused with a fresh baseline.").arg(normHost));
-            } else {
-                setNotice(tr("Connected to %1").arg(normHost));
-            }
-            reconcileMounts();
-            updateRemoteTimer();
-            emit connectFinished(true);
         });
     };
 

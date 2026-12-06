@@ -52,7 +52,7 @@ void printUsage() {
         << "  omadrive [open]                         Launch the desktop app\n"
         << "  omadrive status [--json]                Show NAS connection, tasks, and service status\n"
         << "  omadrive list [--json]                  List configured sync folders\n"
-        << "  omadrive sync [--task NAME] [--dry-run] [--json]\n"
+        << "  omadrive sync [--task NAME] [--dry-run] [--allow-mass-delete] [--max-deletes N] [--json]\n"
         << "                                          Run a one-shot sync\n"
         << "  omadrive hydrate <task> <file> [--json] Download an online-only file on demand\n"
         << "  omadrive offload <task> <file> [--json] Free local space for a synced file\n"
@@ -115,6 +115,8 @@ int runCli(int argc, char *argv[]) {
     QString taskFilter;
     bool json = false;
     bool dryRun = false;
+    bool allowMassDelete = false;
+    int maxDeletes = 10;
     QStringList positional;
 
     for (int i = 0; i < args.size(); ++i) {
@@ -123,6 +125,10 @@ int runCli(int argc, char *argv[]) {
             json = true;
         } else if (a == QLatin1String("--dry-run")) {
             dryRun = true;
+        } else if (a == QLatin1String("--allow-mass-delete")) {
+            allowMassDelete = true;
+        } else if (a == QLatin1String("--max-deletes") && i + 1 < args.size()) {
+            maxDeletes = qMax(1, args.at(++i).toInt());
         } else if (a == QLatin1String("--config") && i + 1 < args.size()) {
             configDir = args.at(++i);
         } else if (a == QLatin1String("--task") && i + 1 < args.size()) {
@@ -419,10 +425,19 @@ int runCli(int argc, char *argv[]) {
                 sum = s;
                 err = e;
                 loop.quit();
-            });
+            }, allowMassDelete, maxDeletes);
             loop.exec();
             if (!ok)
                 allOk = false;
+            QJsonArray plannedArr;
+            for (const SyncAction &act : sum.plannedActions) {
+                plannedArr.append(QJsonObject{
+                    {QStringLiteral("action"), SyncAction::kindToString(act.kind)},
+                    {QStringLiteral("path"), act.relativePath},
+                    {QStringLiteral("isDir"), act.isDir},
+                    {QStringLiteral("size"), act.size},
+                });
+            }
             results.append(QJsonObject{
                 {QStringLiteral("task"), t.name},
                 {QStringLiteral("ok"), ok},
@@ -433,6 +448,7 @@ int runCli(int argc, char *argv[]) {
                 {QStringLiteral("deletedLocal"), sum.deletedLocal},
                 {QStringLiteral("conflicts"), sum.conflicts},
                 {QStringLiteral("offloaded"), sum.offloaded},
+                {QStringLiteral("planned"), plannedArr},
                 {QStringLiteral("error"), err},
             });
         }
@@ -448,7 +464,16 @@ int runCli(int argc, char *argv[]) {
                     << " (up=" << o.value(QStringLiteral("uploaded")).toInt()
                     << ", down=" << o.value(QStringLiteral("downloaded")).toInt()
                     << ", online=" << o.value(QStringLiteral("trackedOnline")).toInt()
+                    << ", delRemote=" << o.value(QStringLiteral("deletedRemote")).toInt()
+                    << ", delLocal=" << o.value(QStringLiteral("deletedLocal")).toInt()
                     << ", offloaded=" << o.value(QStringLiteral("offloaded")).toInt() << ")\n";
+                if (dryRun) {
+                    for (const QJsonValue &pv : o.value(QStringLiteral("planned")).toArray()) {
+                        const QJsonObject po = pv.toObject();
+                        out << "  [dry-run] " << po.value(QStringLiteral("action")).toString()
+                            << " " << po.value(QStringLiteral("path")).toString() << "\n";
+                    }
+                }
                 if (!o.value(QStringLiteral("error")).toString().isEmpty())
                     QTextStream(stderr) << "  " << o.value(QStringLiteral("error")).toString() << "\n";
             }

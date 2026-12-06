@@ -113,6 +113,7 @@
   "Local sync folder is missing or unmounted; aborting sync to prevent deletions.": "Lokal synkroniseringsmappe mangler eller er ikke monteret; afbryder for at undgå sletninger.",
   "Login request failed: %1": "Login mislykkedes: %1",
   "Manual offload only": "Kun manuel aflastning",
+  "Mass-delete circuit breaker tripped: %1 of %2 tracked files planned for deletion (limit %3 or 25%). Run with --allow-mass-delete to override.": "Afbryder mod massesletning udløst: %1 af %2 sporede filer planlagt til sletning (grænse %3 eller 25%). Kør med --allow-mass-delete for at tilsidesætte.",
   "Mount on-demand virtual folder (FUSE3)": "Monter virtuel mappe ved behov (FUSE3)",
   "Mount on-demand virtual folder (requires fuse3)": "Monter virtuel mappe ved behov (kræver fuse3)",
   "NAS address (e.g. https://nas.local:5001)": "NAS-adresse (f.eks. https://nas.local:5001)",

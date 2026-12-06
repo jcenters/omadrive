@@ -33,6 +33,12 @@ bool remoteMatchesBase(const SyncEntry &remote, const SyncEntry &base) {
         return false;
     if (remote.isDir)
         return true;
+    if (!remote.remoteHash.isEmpty() && !base.remoteHash.isEmpty())
+        return remote.size == base.size && remote.remoteHash == base.remoteHash;
+    if (!remote.remoteVersionId.isEmpty() && !base.remoteVersionId.isEmpty())
+        return remote.size == base.size && remote.remoteVersionId == base.remoteVersionId;
+    if (remote.remoteSyncId > 0 && base.remoteSyncId > 0)
+        return remote.size == base.size && remote.remoteSyncId == base.remoteSyncId;
     return remote.size == base.size && !mtimeDiffers(remote.remoteMtime, base.remoteMtime);
 }
 
@@ -133,6 +139,60 @@ SyncEngine::SyncEngine(SyncStore *store, RemoteClient *client, QObject *parent)
     });
 }
 
+QString SyncAction::kindToString(Kind k) {
+    switch (k) {
+    case Kind::CreateRemoteDir:
+        return QStringLiteral("create-remote-dir");
+    case Kind::CreateLocalDir:
+        return QStringLiteral("create-local-dir");
+    case Kind::TrackOnlineDir:
+        return QStringLiteral("track-online-dir");
+    case Kind::TrackOnlineFile:
+        return QStringLiteral("track-online-file");
+    case Kind::UpdateOnlineMeta:
+        return QStringLiteral("update-online-meta");
+    case Kind::UploadFile:
+        return QStringLiteral("upload");
+    case Kind::DownloadFile:
+        return QStringLiteral("download");
+    case Kind::DeleteRemote:
+        return QStringLiteral("delete-remote");
+    case Kind::DeleteLocal:
+        return QStringLiteral("delete-local");
+    case Kind::ResolveConflictKeepBoth:
+        return QStringLiteral("conflict-keep-both");
+    case Kind::AdoptExisting:
+        return QStringLiteral("adopt");
+    case Kind::ForgetBaseline:
+        return QStringLiteral("forget-baseline");
+    }
+    return QStringLiteral("unknown");
+}
+
+bool SyncEngine::checkMassDeleteBreaker(const SyncManifest &baseline, const QList<SyncAction> &actions,
+                                        int maxDeletes, int *plannedDeletesOut, int *trackedFilesOut) {
+    int plannedDeletes = 0;
+    for (const SyncAction &act : actions) {
+        if (!act.isDir && (act.kind == SyncAction::Kind::DeleteLocal || act.kind == SyncAction::Kind::DeleteRemote))
+            ++plannedDeletes;
+    }
+    int trackedFiles = 0;
+    for (auto it = baseline.begin(); it != baseline.end(); ++it) {
+        if (!it.value().isDir)
+            ++trackedFiles;
+    }
+    if (plannedDeletesOut)
+        *plannedDeletesOut = plannedDeletes;
+    if (trackedFilesOut)
+        *trackedFilesOut = trackedFiles;
+    if (plannedDeletes <= 0)
+        return false;
+    const int limit = qMax(1, maxDeletes);
+    if (plannedDeletes > limit)
+        return true;
+    return trackedFiles >= 4 && (plannedDeletes * 4 > trackedFiles);
+}
+
 QString SyncEngine::conflictCopyName(const QString &relativePath, const QDateTime &when) {
     const QString stamp = when.toUTC().toString(QStringLiteral("yyyy-MM-dd HHmmss"));
     const int slash = relativePath.lastIndexOf(QLatin1Char('/'));
@@ -161,9 +221,16 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
     QList<SyncAction> fileOps;
     QList<SyncAction> deletes;
 
-    auto push = [&](QList<SyncAction> &bucket, const SyncAction &act) {
+    const SyncEntry *currentRemote = nullptr;
+    auto push = [&](QList<SyncAction> &bucket, SyncAction act) {
+        if (currentRemote) {
+            act.remoteFileId = currentRemote->remoteFileId;
+            act.remoteSyncId = currentRemote->remoteSyncId;
+            act.remoteVersionId = currentRemote->remoteVersionId;
+            act.remoteHash = currentRemote->remoteHash;
+        }
         if (isDirectionAllowed(task.direction, act.kind))
-            bucket.append(act);
+            bucket.append(std::move(act));
     };
 
     for (const QString &rel : sortedPaths) {
@@ -177,6 +244,7 @@ QList<SyncAction> SyncEngine::plan(const SyncTask &task, const SyncManifest &bas
         const SyncEntry base = inBase ? baseline.value(rel) : SyncEntry{};
         const SyncEntry loc = inLocal ? local.value(rel) : SyncEntry{};
         const SyncEntry rem = inRemote ? remote.value(rel) : SyncEntry{};
+        currentRemote = inRemote ? &rem : nullptr;
 
         // File vs directory type collision: never overwrite or delete either side.
         if (inLocal && inRemote && loc.isDir != rem.isDir)
@@ -485,7 +553,8 @@ void SyncEngine::logEvent(const SyncTask &task, const QString &action, const QSt
 }
 
 void SyncEngine::syncTask(const SyncTask &task, bool dryRun,
-                          std::function<void(bool ok, const SyncSummary &summary, const QString &error)> callback) {
+                          std::function<void(bool ok, const SyncSummary &summary, const QString &error)> callback,
+                          bool allowMassDelete, int maxDeletes) {
     if (m_syncing) {
         if (callback)
             callback(false, {}, tr("Another sync is already in progress."));
@@ -571,8 +640,8 @@ void SyncEngine::syncTask(const SyncTask &task, bool dryRun,
     const SyncManifest local = localScan.entries;
 
     m_client->listTree(task.remotePath, task.ignorePatterns,
-                       [this, task, currentBinding, generation, dryRun, baseline, local, rootPath, locker,
-                        taskLock = std::move(taskLock), callback](
+                       [this, task, currentBinding, generation, dryRun, allowMassDelete, maxDeletes,
+                        baseline, local, rootPath, locker, taskLock = std::move(taskLock), callback](
                            bool ok, const SyncManifest &remote, const QString &error) mutable {
         auto releaseLock = [&taskLock]() {
             if (taskLock) {
@@ -639,6 +708,7 @@ void SyncEngine::syncTask(const SyncTask &task, bool dryRun,
 
         if (dryRun) {
             SyncSummary summary;
+            summary.plannedActions = actions;
             for (const SyncAction &act : actions) {
                 switch (act.kind) {
                 case SyncAction::Kind::UploadFile:
@@ -675,6 +745,25 @@ void SyncEngine::syncTask(const SyncTask &task, bool dryRun,
             if (callback)
                 callback(true, summary, {});
             return;
+        }
+
+        if (!allowMassDelete) {
+            int plannedDeletes = 0;
+            int trackedFiles = 0;
+            if (checkMassDeleteBreaker(updatedManifest, actions, maxDeletes, &plannedDeletes, &trackedFiles)) {
+                const QString msg = tr("Mass-delete circuit breaker tripped: %1 of %2 tracked files planned for deletion (limit %3 or 25%). Run with --allow-mass-delete to override.")
+                                        .arg(plannedDeletes)
+                                        .arg(trackedFiles)
+                                        .arg(qMax(1, maxDeletes));
+                releaseLock();
+                m_syncing = false;
+                m_currentTaskId.clear();
+                emit syncingChanged();
+                logEvent(task, QStringLiteral("error"), task.name, 0, msg, true);
+                if (callback)
+                    callback(false, {}, msg);
+                return;
+            }
         }
 
         m_totalSteps = static_cast<int>(actions.size());
@@ -739,6 +828,10 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
             entry.size = act.size;
             entry.remoteMtime = act.remoteMtime;
             entry.state = HydrationState::Online;
+            entry.remoteFileId = act.remoteFileId;
+            entry.remoteSyncId = act.remoteSyncId;
+            entry.remoteVersionId = act.remoteVersionId;
+            entry.remoteHash = act.remoteHash;
             manifest.insert(act.relativePath, entry);
             ++summary.trackedOnline;
             if (act.kind == SyncAction::Kind::TrackOnlineFile)
@@ -755,6 +848,10 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
             entry.localMtime = act.localMtime;
             entry.remoteMtime = act.remoteMtime;
             entry.state = act.targetState;
+            entry.remoteFileId = act.remoteFileId;
+            entry.remoteSyncId = act.remoteSyncId;
+            entry.remoteVersionId = act.remoteVersionId;
+            entry.remoteHash = act.remoteHash;
             // Do NOT forge contentSha256 on adopted files: remote bytes were
             // never transferred, so this entry stays ineligible for eviction
             // until verified by an actual transfer.
@@ -859,6 +956,10 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
                     entry.contentSha256 = res.sha256;
                     entry.state = act.targetState;
                     entry.lastAccessedAt = nowSecs;
+                    entry.remoteFileId = res.remoteFileId;
+                    entry.remoteSyncId = res.remoteSyncId;
+                    entry.remoteVersionId = res.remoteVersionId;
+                    entry.remoteHash = res.remoteHash;
                     SyncStore::statContainedFile(rootPath, act.relativePath, &entry.localMtime,
                                                  &entry.localInode, &entry.localCtimeNs);
                     manifest.insert(act.relativePath, entry);
@@ -917,6 +1018,10 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
                     entry.contentSha256 = res.sha256;
                     entry.state = act.targetState;
                     entry.lastAccessedAt = nowSecs;
+                    entry.remoteFileId = act.remoteFileId;
+                    entry.remoteSyncId = act.remoteSyncId;
+                    entry.remoteVersionId = act.remoteVersionId;
+                    entry.remoteHash = act.remoteHash;
                     SyncStore::statContainedFile(rootPath, act.relativePath, &entry.localMtime,
                                                  &entry.localInode, &entry.localCtimeNs);
                     manifest.insert(act.relativePath, entry);
@@ -973,6 +1078,10 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
                     entry.contentSha256 = res.sha256;
                     entry.state = act.targetState;
                     entry.lastAccessedAt = nowSecs;
+                    entry.remoteFileId = act.remoteFileId;
+                    entry.remoteSyncId = act.remoteSyncId;
+                    entry.remoteVersionId = act.remoteVersionId;
+                    entry.remoteHash = act.remoteHash;
                     SyncStore::statContainedFile(rootPath, act.relativePath, &entry.localMtime,
                                                  &entry.localInode, &entry.localCtimeNs);
                     manifest.insert(act.relativePath, entry);
