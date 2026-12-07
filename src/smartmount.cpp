@@ -60,6 +60,33 @@ bool isWritableOpenFlags(int flags) {
     return (static_cast<unsigned int>(flags) & writeMask) != 0u;
 }
 
+class ActiveWriterGuard {
+public:
+    ActiveWriterGuard(SmartMount::Session *session, const QString &rel, bool active = true)
+        : m_session(session), m_rel(rel), m_active(active && session != nullptr) {
+        if (m_active) {
+            std::lock_guard<std::mutex> lock(m_session->mutex);
+            m_session->activeWriters[m_rel] = m_session->activeWriters.value(m_rel, 0) + 1;
+        }
+    }
+    ~ActiveWriterGuard() {
+        if (m_active) {
+            std::lock_guard<std::mutex> lock(m_session->mutex);
+            const int next = m_session->activeWriters.value(m_rel, 0) - 1;
+            if (next <= 0)
+                m_session->activeWriters.remove(m_rel);
+            else
+                m_session->activeWriters[m_rel] = next;
+        }
+    }
+    void release() { m_active = false; }
+
+private:
+    SmartMount::Session *m_session = nullptr;
+    QString m_rel;
+    bool m_active = false;
+};
+
 SmartMount::Session *sessionFromContext() {
     auto *ctx = fuse_get_context();
     return ctx ? static_cast<SmartMount::Session *>(ctx->private_data) : nullptr;
@@ -234,6 +261,9 @@ int omadrive_open(const char *path, struct fuse_file_info *fi) {
     if (local.isEmpty())
         return -EACCES;
 
+    const bool writable = isWritableOpenFlags(fi->flags);
+    ActiveWriterGuard writerGuard(s, rel, writable);
+
     if (!QFile::exists(QString::fromUtf8(local))) {
         bool inManifest = false;
         {
@@ -246,26 +276,11 @@ int omadrive_open(const char *path, struct fuse_file_info *fi) {
             return -EIO;
     }
 
-    const bool writable = isWritableOpenFlags(fi->flags);
-    if (writable) {
-        std::lock_guard<std::mutex> lock(s->mutex);
-        s->activeWriters[rel] = s->activeWriters.value(rel, 0) + 1;
-    }
-
     const int openFlags = static_cast<int>(static_cast<unsigned int>(fi->flags) | static_cast<unsigned int>(O_NOFOLLOW));
     const int fd = ::open(local.constData(), openFlags);
-    if (fd < 0) {
-        const int err = errno;
-        if (writable) {
-            std::lock_guard<std::mutex> lock(s->mutex);
-            const int next = s->activeWriters.value(rel, 0) - 1;
-            if (next <= 0)
-                s->activeWriters.remove(rel);
-            else
-                s->activeWriters[rel] = next;
-        }
-        return -err;
-    }
+    if (fd < 0)
+        return -errno;
+    writerGuard.release();
     auto *handle = new OpenHandle{fd, writable, rel};
     fi->fh = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
 
@@ -369,6 +384,10 @@ int omadrive_truncate(const char *path, off_t size, struct fuse_file_info *fi) {
     const QByteArray local = cachePathFor(s, rel);
     if (local.isEmpty())
         return -EACCES;
+
+    // Count path-based truncate as an active writer across hydration and
+    // ftruncate so concurrent unlink/rename/offload cannot discard the file.
+    ActiveWriterGuard writerGuard(s, rel, true);
     struct stat st{};
     if (::lstat(local.constData(), &st) != 0 && errno == ENOENT) {
         bool inManifest = false;
@@ -385,7 +404,10 @@ int omadrive_truncate(const char *path, off_t size, struct fuse_file_info *fi) {
     const int res = ::ftruncate(fd, size);
     const int err = errno;
     ::close(fd);
-    return res < 0 ? -err : 0;
+    if (res < 0)
+        return -err;
+    notifyLocalWrite(s, rel);
+    return 0;
 }
 
 int omadrive_mkdir(const char *path, mode_t mode) {

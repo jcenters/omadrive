@@ -581,6 +581,7 @@ public:
 
     QTcpServer server;
     bool driveApiMode = false;
+    bool omitDriveRevisionIds = false;
     bool requireOtp = false;
     bool injectJsonDownloadError = false;
     bool injectRedirect = false;
@@ -773,14 +774,19 @@ private:
                     if (name.contains(QLatin1Char('/')))
                         continue;
                     const qint64 mt = storedMtimes.value(it.key(), 1700000100);
-                    items.append(QJsonObject{
+                    QJsonObject obj{
                         {QStringLiteral("name"), name},
                         {QStringLiteral("display_path"), it.key()},
                         {QStringLiteral("type"), QStringLiteral("file")},
                         {QStringLiteral("size"), it.value().size()},
                         {QStringLiteral("modified_time"), mt},
                         {QStringLiteral("file_id"), QStringLiteral("fid_") + name},
-                    });
+                    };
+                    if (!omitDriveRevisionIds) {
+                        obj.insert(QStringLiteral("hash"),
+                                   QString::fromLatin1(QCryptographicHash::hash(it.value(), QCryptographicHash::Md5).toHex()));
+                    }
+                    items.append(obj);
                 }
                 const QJsonObject resp{
                     {QStringLiteral("success"), true},
@@ -801,7 +807,7 @@ private:
                 const int slash = path.lastIndexOf(QLatin1Char('/'));
                 const QString name = slash >= 0 ? path.mid(slash + 1) : path;
                 const qint64 mt = storedMtimes.value(path, 1700000100);
-                const QJsonObject data{
+                QJsonObject data{
                     {QStringLiteral("name"), name},
                     {QStringLiteral("display_path"), path},
                     {QStringLiteral("type"), QStringLiteral("file")},
@@ -809,6 +815,10 @@ private:
                     {QStringLiteral("modified_time"), mt},
                     {QStringLiteral("file_id"), QStringLiteral("fid_") + name},
                 };
+                if (!omitDriveRevisionIds) {
+                    data.insert(QStringLiteral("hash"),
+                                QString::fromLatin1(QCryptographicHash::hash(storedFiles.value(path), QCryptographicHash::Md5).toHex()));
+                }
                 sendResponse(sock, QJsonDocument(QJsonObject{{QStringLiteral("success"), true}, {QStringLiteral("data"), data}}).toJson());
                 return;
             }
@@ -4871,6 +4881,150 @@ private slots:
             SyncManifest base3 = base2;
             base3.insert("c.txt", SyncEntry{QStringLiteral("c.txt")});
             QVERIFY(SyncEngine::checkMassDeleteBreaker(base3, del2, 10)); // 2/3 = 67% > 25% trips!
+        }
+
+        // Grok followup 1: A Drive file_id alone (without hash, version_id, or sync_id)
+        // must NOT authorize DeleteRemote, because file_id does not change when bytes change.
+        {
+            QTemporaryDir dir;
+            MockDsmServer dsm;
+            dsm.driveApiMode = true;
+            dsm.omitDriveRevisionIds = true; // Only file_id + size + modified_time, NO hash/version/sync_id!
+            dsm.storedFiles.clear();
+            dsm.storedFiles.insert("/team-folders/TeamFolder/fidonly.txt", "AAAA");
+            QVERIFY(dsm.start());
+
+            SynologyClient client;
+            client.configure(dsm.url(), "alex", "pw", false);
+            bool done = false;
+            client.connectServer({}, [&](bool ok, bool, const QString &err) {
+                QVERIFY2(ok, qPrintable(err));
+                done = true;
+            });
+            QTRY_VERIFY(done);
+
+            SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+            SyncTask task;
+            task.id = "grok_fid_only";
+            task.localPath = dir.filePath("local");
+            task.remotePath = "/team-folders/TeamFolder";
+            task.smartSync = false;
+            task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+            SyncEngine engine(&store, &client);
+            done = false;
+            engine.syncTask(task, false, [&](bool ok, const SyncSummary &, const QString &err) {
+                QVERIFY2(ok, qPrintable(err));
+                done = true;
+            });
+            QTRY_VERIFY(done);
+            QVERIFY(!store.loadManifest(task.id).value("fidonly.txt").remoteFileId.isEmpty());
+            QVERIFY(store.loadManifest(task.id).value("fidonly.txt").remoteHash.isEmpty());
+
+            // Delete locally while NAS only exposes file_id (no hash/version/sync_id) -> MUST refuse DeleteRemote!
+            QVERIFY(QFile::remove(dir.filePath("local/fidonly.txt")));
+            done = false;
+            SyncSummary delSum;
+            engine.syncTask(task, false, [&](bool ok, const SyncSummary &s, const QString &err) {
+                QVERIFY2(ok, qPrintable(err));
+                delSum = s;
+                done = true;
+            });
+            QTRY_VERIFY(done);
+            QCOMPARE(delSum.deletedRemote, 0);
+            QCOMPARE(delSum.conflicts, 1);
+            QVERIFY(dsm.storedFiles.contains("/team-folders/TeamFolder/fidonly.txt"));
+
+            // Once server supplies a real content hash, DeleteRemote proceeds cleanly.
+            dsm.omitDriveRevisionIds = false;
+            done = false;
+            engine.syncTask(task, false, [&](bool ok, const SyncSummary &s, const QString &err) {
+                QVERIFY2(ok, qPrintable(err));
+                QCOMPARE(s.deletedRemote, 1);
+                done = true;
+            });
+            QTRY_VERIFY(done);
+            QVERIFY(!dsm.storedFiles.contains("/team-folders/TeamFolder/fidonly.txt"));
+        }
+
+        // Grok followup 2: Path-based FUSE truncate(2) counts as an active writer and
+        // blocks concurrent unlink() with EBUSY so the shortened file is never lost.
+        if (SmartMount::isAvailable()) {
+            QTemporaryDir dir;
+            SyncStore store(dir.filePath("cfg"), dir.filePath("cache"));
+            FakeRemoteClient client;
+            client.connected = true;
+            client.currentHost = "https://nas.local:5001";
+            client.currentUser = "alex";
+            client.files.insert("/home/Drive/shrink.txt", {false, "0123456789", 1700000100});
+
+            SyncTask task;
+            task.id = "grok_trunc_writer";
+            task.name = "GrokTrunc";
+            task.localPath = dir.filePath("mnt");
+            task.remotePath = "/home/Drive";
+            task.smartSync = true;
+            task.mountOnDemand = true;
+            task.ignorePatterns = SyncTask::defaultIgnorePatterns();
+
+            SyncEngine engine(&store, &client);
+            bool syncDone = false;
+            engine.syncTask(task, false, [&](bool ok, const SyncSummary &, const QString &err) {
+                QVERIFY2(ok, qPrintable(err));
+                syncDone = true;
+            });
+            QTRY_VERIFY(syncDone);
+
+            SmartMount mount(&store, &engine);
+            engine.setActiveWriterChecker([&mount](const QString &tid, const QString &rel) {
+                return mount.hasActiveWriter(tid, rel);
+            });
+            QString mountErr;
+            QVERIFY2(mount.mountTask(task, &mountErr), qPrintable(mountErr));
+
+            // Pause the hydration triggered by path-based truncate(2) so we can
+            // deterministically inspect activeWriters and race offloadFile right
+            // inside omadrive_truncate!
+            client.holdNextDownload = true;
+            std::atomic<bool> truncDone{false};
+            int truncRc = 0;
+            const QString mnt = task.localPath;
+            std::thread truncThread([&]() {
+                const QByteArray p = (mnt + "/shrink.txt").toUtf8();
+                truncRc = ::truncate(p.constData(), 4);
+                truncDone = true;
+            });
+            struct ThreadGuard {
+                FakeRemoteClient *c;
+                std::thread *t;
+                ~ThreadGuard() {
+                    if (c)
+                        c->releaseHeldDownload();
+                    if (t && t->joinable())
+                        t->join();
+                }
+            } truncGuard{&client, &truncThread};
+
+            QTRY_VERIFY_WITH_TIMEOUT(client.heldDownload != nullptr, 10000);
+            QVERIFY2(mount.hasActiveWriter(task.id, "shrink.txt"),
+                     "Path-based truncate must register an active writer");
+
+            // Offload during path-based truncate MUST be refused while active writer is held!
+            QString offloadErr;
+            QVERIFY(!engine.offloadFile(task, "shrink.txt", &offloadErr));
+
+            // Release hydration -> path-based truncate finishes and leaves "0123" intact!
+            client.releaseHeldDownload();
+            QTRY_VERIFY_WITH_TIMEOUT(truncDone.load(), 10000);
+            truncThread.join();
+            QCOMPARE(truncRc, 0);
+            QTRY_VERIFY(!mount.hasActiveWriter(task.id, "shrink.txt"));
+
+            mount.unmountTask(task.id);
+            QVERIFY(store.loadPendingDeletes(task.id).isEmpty());
+            QFile sf(store.cacheDirForTask(task.id) + "/shrink.txt");
+            QVERIFY(sf.open(QIODevice::ReadOnly));
+            QCOMPARE(sf.readAll(), QByteArray("0123"));
         }
     }
 

@@ -45,11 +45,12 @@ bool remoteMatchesBase(const SyncEntry &remote, const SyncEntry &base) {
 }
 
 bool hasStrongRemoteRevision(const RemoteItem &cur, const SyncAction &act) {
+    // A Synology Drive file_id stays unchanged when file bytes change; require
+    // an actual content/revision identifier (hash, version_id, or sync_id).
     const bool hasHash = !act.remoteHash.isEmpty() && !cur.remoteHash.isEmpty();
     const bool hasVersion = !act.remoteVersionId.isEmpty() && !cur.versionId.isEmpty();
     const bool hasSyncId = act.remoteSyncId > 0 && cur.syncId > 0;
-    const bool hasFileId = !act.remoteFileId.isEmpty() && !cur.fileId.isEmpty();
-    return hasHash || hasVersion || hasSyncId || hasFileId;
+    return hasHash || hasVersion || hasSyncId;
 }
 
 bool remoteItemMatchesPrecondition(const RemoteItem &cur, const SyncAction &act) {
