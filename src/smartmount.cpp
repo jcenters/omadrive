@@ -407,6 +407,26 @@ int omadrive_mkdir(const char *path, mode_t mode) {
     return 0;
 }
 
+bool hasActiveWriterInSubtreeLocked(const SmartMount::Session *s, const QString &rel) {
+    if (s->activeWriters.value(rel, 0) > 0)
+        return true;
+    const QString prefix = rel + QLatin1Char('/');
+    for (auto it = s->activeWriters.begin(); it != s->activeWriters.end(); ++it) {
+        if (it.value() > 0 && it.key().startsWith(prefix))
+            return true;
+    }
+    return false;
+}
+
+bool hasManifestChildLocked(const SmartMount::Session *s, const QString &rel) {
+    const QString prefix = rel + QLatin1Char('/');
+    for (auto it = s->manifest.begin(); it != s->manifest.end(); ++it) {
+        if (it.key().startsWith(prefix))
+            return true;
+    }
+    return false;
+}
+
 int omadrive_unlink(const char *path) {
     auto *s = sessionFromContext();
     if (!s)
@@ -415,20 +435,21 @@ int omadrive_unlink(const char *path) {
     const QByteArray local = cachePathFor(s, rel);
     if (local.isEmpty())
         return -EACCES;
-    if (::unlink(local.constData()) < 0) {
-        if (errno != ENOENT)
-            return -errno;
+    {
         std::lock_guard<std::mutex> lock(s->mutex);
-        if (s->manifest.contains(rel) && !s->manifest.value(rel).isDir)
-            return -EOPNOTSUPP;
-        return -ENOENT;
+        if (s->activeWriters.value(rel, 0) > 0)
+            return -EBUSY;
+        if (::unlink(local.constData()) < 0) {
+            if (errno != ENOENT)
+                return -errno;
+            if (s->manifest.contains(rel) && !s->manifest.value(rel).isDir)
+                return -EOPNOTSUPP;
+            return -ENOENT;
+        }
+        s->manifest.remove(rel);
     }
     if (s->store)
         s->store->recordPendingDelete(s->task.id, rel);
-    {
-        std::lock_guard<std::mutex> lock(s->mutex);
-        s->manifest.remove(rel);
-    }
     notifyLocalWrite(s, rel);
     return 0;
 }
@@ -441,25 +462,23 @@ int omadrive_rmdir(const char *path) {
     const QByteArray local = cachePathFor(s, rel);
     if (local.isEmpty())
         return -EACCES;
-    if (::rmdir(local.constData()) < 0) {
-        if (errno != ENOENT)
-            return -errno;
+    {
         std::lock_guard<std::mutex> lock(s->mutex);
-        const QString prefix = rel + QLatin1Char('/');
-        for (auto it = s->manifest.begin(); it != s->manifest.end(); ++it) {
-            if (it.key().startsWith(prefix))
-                return -ENOTEMPTY;
+        if (hasActiveWriterInSubtreeLocked(s, rel))
+            return -EBUSY;
+        if (hasManifestChildLocked(s, rel))
+            return -ENOTEMPTY;
+        if (::rmdir(local.constData()) < 0) {
+            if (errno != ENOENT)
+                return -errno;
+            if (s->manifest.contains(rel) && s->manifest.value(rel).isDir)
+                return -EOPNOTSUPP;
+            return -ENOENT;
         }
-        if (s->manifest.contains(rel) && s->manifest.value(rel).isDir)
-            return -EOPNOTSUPP;
-        return -ENOENT;
+        s->manifest.remove(rel);
     }
     if (s->store)
         s->store->recordPendingDelete(s->task.id, rel);
-    {
-        std::lock_guard<std::mutex> lock(s->mutex);
-        s->manifest.remove(rel);
-    }
     notifyLocalWrite(s, rel);
     return 0;
 }
@@ -476,6 +495,11 @@ int omadrive_rename(const char *from, const char *to, unsigned int flags) {
     const QByteArray dst = cachePathFor(s, relTo);
     if (src.isEmpty() || dst.isEmpty())
         return -EACCES;
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        if (hasActiveWriterInSubtreeLocked(s, relFrom) || hasActiveWriterInSubtreeLocked(s, relTo))
+            return -EBUSY;
+    }
     struct stat st{};
     if (::lstat(src.constData(), &st) != 0) {
         if (errno != ENOENT)
@@ -487,14 +511,8 @@ int omadrive_rename(const char *from, const char *to, unsigned int flags) {
             if (s->manifest.contains(relFrom)) {
                 onlineFile = !s->manifest.value(relFrom).isDir;
                 manifestDir = s->manifest.value(relFrom).isDir;
-            } else {
-                const QString prefix = relFrom + QLatin1Char('/');
-                for (auto it = s->manifest.begin(); it != s->manifest.end(); ++it) {
-                    if (it.key().startsWith(prefix)) {
-                        manifestDir = true;
-                        break;
-                    }
-                }
+            } else if (hasManifestChildLocked(s, relFrom)) {
+                manifestDir = true;
             }
         }
         if (manifestDir)
@@ -505,15 +523,17 @@ int omadrive_rename(const char *from, const char *to, unsigned int flags) {
             return -EIO;
     }
     SyncStore::ensurePrivateDir(QFileInfo(QString::fromUtf8(dst)).absolutePath());
-    if (::rename(src.constData(), dst.constData()) < 0)
-        return -errno;
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        if (hasActiveWriterInSubtreeLocked(s, relFrom) || hasActiveWriterInSubtreeLocked(s, relTo))
+            return -EBUSY;
+        if (::rename(src.constData(), dst.constData()) < 0)
+            return -errno;
+        s->manifest.remove(relFrom);
+    }
     if (s->store) {
         s->store->recordPendingDelete(s->task.id, relFrom);
         s->store->clearPendingDelete(s->task.id, relTo);
-    }
-    {
-        std::lock_guard<std::mutex> lock(s->mutex);
-        s->manifest.remove(relFrom);
     }
     notifyLocalWrite(s, relTo);
     return 0;

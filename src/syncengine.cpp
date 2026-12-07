@@ -44,6 +44,14 @@ bool remoteMatchesBase(const SyncEntry &remote, const SyncEntry &base) {
     return remote.size == base.size && !mtimeDiffers(remote.remoteMtime, base.remoteMtime);
 }
 
+bool hasStrongRemoteRevision(const RemoteItem &cur, const SyncAction &act) {
+    const bool hasHash = !act.remoteHash.isEmpty() && !cur.remoteHash.isEmpty();
+    const bool hasVersion = !act.remoteVersionId.isEmpty() && !cur.versionId.isEmpty();
+    const bool hasSyncId = act.remoteSyncId > 0 && cur.syncId > 0;
+    const bool hasFileId = !act.remoteFileId.isEmpty() && !cur.fileId.isEmpty();
+    return hasHash || hasVersion || hasSyncId || hasFileId;
+}
+
 bool remoteItemMatchesPrecondition(const RemoteItem &cur, const SyncAction &act) {
     if (cur.isDir != act.isDir)
         return false;
@@ -250,7 +258,7 @@ bool SyncEngine::checkMassDeleteBreaker(const SyncManifest &baseline, const QLis
     const int limit = qMax(1, maxDeletes);
     if (plannedDeletes > limit)
         return true;
-    return trackedFiles >= 4 && (plannedDeletes * 4 > trackedFiles);
+    return plannedDeletes >= 2 && trackedFiles > 0 && (plannedDeletes * 4 > trackedFiles);
 }
 
 QString SyncEngine::conflictCopyName(const QString &relativePath, const QDateTime &when, int attempt) {
@@ -1055,8 +1063,22 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
                     resumeAsync(std::move(manifest), summary);
                     return;
                 }
+                // On FileStation (or any backend without file/sync/version/hash
+                // IDs and without Drive's versioned conflict handling), refuse
+                // to send overwrite=true over an existing file based only on
+                // size and mtime.
+                if (act.expectedRemoteExists && !hasStrongRemoteRevision(cur, act) && !m_client->usesDriveApi()) {
+                    ++summary.conflicts;
+                    logEvent(task, QStringLiteral("conflict"), act.relativePath, act.size,
+                             tr("Remote server lacks revision IDs; skipping overwrite to preserve NAS copy."));
+                    resumeAsync(std::move(manifest), summary);
+                    return;
+                }
 
-                m_client->uploadFile(rootPath, act.relativePath, remotePath, act.localMtime,
+                // When creating a new file, pass allowOverwrite=false so
+                // FileStation refuses to clobber a file created mid-upload.
+                const bool allowOverwrite = act.expectedRemoteExists;
+                m_client->uploadFile(rootPath, act.relativePath, remotePath, act.localMtime, allowOverwrite,
                                      [this, task, act, rootPath, nowSecs, manifest, summary, resumeAsync](const UploadResult &res) mutable {
                     if (res.ok) {
                         SyncEntry entry = manifest.value(act.relativePath);
@@ -1227,15 +1249,22 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
         case SyncAction::Kind::DeleteRemote: {
             const bool isDir = act.isDir || manifest.value(act.relativePath).isDir;
             auto doDelete = [this, task, act, remotePath, isDir, manifest, summary, resumeAsync]() mutable {
-                m_client->deletePath(remotePath, isDir, [this, task, act, manifest, summary, resumeAsync](bool ok, const QString &err) mutable {
-                    if (ok) {
+                m_client->deletePath(remotePath, isDir, [this, task, act, manifest, summary, resumeAsync](const DeleteResult &res) mutable {
+                    if (!res.ok) {
+                        // Leave manifest and pending-delete tombstone intact
+                        // until a later stat confirms the path is gone.
+                        ++summary.errors;
+                        logEvent(task, QStringLiteral("error"), act.relativePath, act.size, res.error, true);
+                    } else if (res.skippedNonEmpty || !res.deleted) {
+                        // Non-empty directory kept on NAS: do not drop from
+                        // manifest or report as deleted.
+                        logEvent(task, QStringLiteral("info"), act.relativePath, act.size,
+                                 tr("Kept non-empty remote folder."));
+                    } else {
                         manifest.remove(act.relativePath);
                         m_store->clearPendingDelete(task.id, act.relativePath);
                         ++summary.deletedRemote;
                         logEvent(task, QStringLiteral("delete-remote"), act.relativePath, act.size);
-                    } else {
-                        ++summary.errors;
-                        logEvent(task, QStringLiteral("error"), act.relativePath, act.size, err, true);
                     }
                     resumeAsync(std::move(manifest), summary);
                 });
@@ -1258,6 +1287,13 @@ void SyncEngine::executeActions(const SyncTask &task, const ManifestBinding &bin
                 if (!exists) {
                     manifest.remove(act.relativePath);
                     m_store->clearPendingDelete(task.id, act.relativePath);
+                    resumeAsync(std::move(manifest), summary);
+                    return;
+                }
+                if (!hasStrongRemoteRevision(cur, act)) {
+                    ++summary.conflicts;
+                    logEvent(task, QStringLiteral("conflict"), act.relativePath, act.size,
+                             tr("Remote server lacks revision IDs; skipping remote delete to preserve NAS copy."));
                     resumeAsync(std::move(manifest), summary);
                     return;
                 }

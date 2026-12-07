@@ -284,12 +284,11 @@ HydrationState hydrationStateFromString(const QString &value) {
 }
 
 QString normalizeRemotePath(const QString &path) {
-    // Preserve exact filename whitespace (do not .trimmed()!) so distinct Linux
-    // filenames like "note" and "note " never collide onto one NAS file.
+    // Preserve exact filename whitespace and literal backslashes (on a Linux
+    // NAS, "a\b" and "a/b" are distinct paths and must never collapse).
     if (path.isEmpty())
         return QStringLiteral("/");
     QString clean = path;
-    clean.replace(QLatin1Char('\\'), QLatin1Char('/'));
     if (!clean.startsWith(QLatin1Char('/')))
         clean.prepend(QLatin1Char('/'));
     while (clean.size() > 1 && clean.endsWith(QLatin1Char('/')))

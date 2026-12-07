@@ -39,6 +39,13 @@ struct DownloadResult {
     bool existedConflict = false;
 };
 
+struct DeleteResult {
+    bool ok = false;
+    bool deleted = false;
+    bool skippedNonEmpty = false;
+    QString error = {};
+};
+
 class RemoteClient : public QObject {
     Q_OBJECT
 
@@ -72,7 +79,12 @@ public:
     virtual void createFolder(const QString &remotePath,
                               std::function<void(bool ok, const QString &error)> callback) = 0;
     virtual void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
-                            qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) = 0;
+                            qint64 localMtimeSecs, bool allowOverwrite,
+                            std::function<void(const UploadResult &result)> callback) = 0;
+    void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
+                    qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) {
+        uploadFile(localRootPath, relativePath, remotePath, localMtimeSecs, true, std::move(callback));
+    }
     virtual void downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
                               qint64 remoteMtimeSecs, bool noOverwrite,
                               const DownloadPrecondition &precondition,
@@ -84,7 +96,14 @@ public:
                      DownloadPrecondition{}, std::move(callback));
     }
     virtual void deletePath(const QString &remotePath, bool isDir,
-                            std::function<void(bool ok, const QString &error)> callback) = 0;
+                            std::function<void(const DeleteResult &result)> callback) = 0;
+    void deletePath(const QString &remotePath, bool isDir,
+                    std::function<void(bool ok, const QString &error)> callback) {
+        deletePath(remotePath, isDir, [cb = std::move(callback)](const DeleteResult &res) {
+            if (cb)
+                cb(res.ok, res.error);
+        });
+    }
 };
 
 class SynologyClient : public RemoteClient {
@@ -118,15 +137,18 @@ public:
 
     void createFolder(const QString &remotePath,
                       std::function<void(bool ok, const QString &error)> callback) override;
+    using RemoteClient::uploadFile;
     void uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
-                    qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) override;
+                    qint64 localMtimeSecs, bool allowOverwrite,
+                    std::function<void(const UploadResult &result)> callback) override;
     using RemoteClient::downloadFile;
     void downloadFile(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
                       qint64 remoteMtimeSecs, bool noOverwrite,
                       const DownloadPrecondition &precondition,
                       std::function<void(const DownloadResult &result)> callback) override;
+    using RemoteClient::deletePath;
     void deletePath(const QString &remotePath, bool isDir,
-                    std::function<void(bool ok, const QString &error)> callback) override;
+                    std::function<void(const DeleteResult &result)> callback) override;
 
     static QByteArray encodeFormFields(const QList<QPair<QString, QString>> &fields);
     static QString normalizeHost(const QString &host);
@@ -146,6 +168,7 @@ private:
     QUrl apiUrl(const QString &apiName, const QString &fallbackPath, const QList<QPair<QString, QString>> &params) const;
     int apiVersion(const QString &apiName, int preferredMax) const;
     QNetworkRequest makeRequest(const QUrl &url) const;
+    void applyTlsRequestConfig(QNetworkRequest *req) const;
     void attachTlsPolicy(QNetworkReply *reply, quint64 authGen);
     QString formatNetworkError(QNetworkReply *reply) const;
     void clearSensitiveAuth();
@@ -169,16 +192,16 @@ private:
     void createFolderImpl(const QString &remotePath, bool retried, quint64 authGen,
                           std::function<void(bool ok, const QString &error)> callback);
     void uploadFileImpl(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
-                        qint64 localMtimeSecs, bool retried, quint64 authGen,
+                        qint64 localMtimeSecs, bool allowOverwrite, bool retried, quint64 authGen,
                         std::function<void(const UploadResult &result)> callback);
     void downloadFileImpl(const QString &remotePath, const QString &localRootPath, const QString &relativePath,
                           qint64 remoteMtimeSecs, bool noOverwrite, const DownloadPrecondition &precondition,
                           bool retried, quint64 authGen,
                           std::function<void(const DownloadResult &result)> callback);
     void sendDeleteRequest(const QString &remotePath, bool retried, quint64 authGen,
-                           std::function<void(bool ok, const QString &error)> callback);
+                           std::function<void(const DeleteResult &result)> callback);
     void waitForDriveTask(const QString &taskId, const QString &deletedPath, int remainingAttempts, quint64 authGen,
-                          std::function<void(bool ok, const QString &error)> callback);
+                          std::function<void(const DeleteResult &result)> callback);
     QNetworkReply *postForm(const QUrl &url, const QList<QPair<QString, QString>> &fields, quint64 authGen, int timeoutMs = 60000);
 
     QNetworkAccessManager m_nam;

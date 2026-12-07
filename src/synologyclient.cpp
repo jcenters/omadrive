@@ -417,12 +417,26 @@ int SynologyClient::apiVersion(const QString &apiName, int preferredMax) const {
     return qBound(1, m_apis.value(apiName).maxVersion, preferredMax);
 }
 
+void SynologyClient::applyTlsRequestConfig(QNetworkRequest *req) const {
+    if (!req || m_verifyTls)
+        return;
+    // Clear the system CA trust store when pinning is active so even a
+    // certificate chained to a system-trusted or local intercepting CA ALWAYS
+    // raises sslErrors BEFORE Qt finishes the handshake or writes any HTTP
+    // headers/credentials (such as the login POST body) onto the socket.
+    QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();
+    sslCfg.setCaCertificates({});
+    sslCfg.setPeerVerifyMode(QSslSocket::VerifyPeer);
+    req->setSslConfiguration(sslCfg);
+}
+
 QNetworkRequest SynologyClient::makeRequest(const QUrl &url) const {
     QNetworkRequest req(url);
     req.setTransferTimeout(60000);
     // Never follow HTTP redirects silently, or cookies/tokens/credentials could
     // be forwarded to an untrusted host.
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    applyTlsRequestConfig(&req);
     // Send DSM session ID via Cookie header instead of URL query string so it
     // never appears in proxy access logs or error messages.
     if (!m_sid.isEmpty())
@@ -636,6 +650,7 @@ void SynologyClient::performLogin(quint64 authGen, const QString &attemptHost, c
     req.setTransferTimeout(45000);
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded"));
+    applyTlsRequestConfig(&req);
 
     QByteArray encoded = encodeFormFields(fields);
     QNetworkReply *reply = m_nam.post(req, encoded);
@@ -1251,12 +1266,13 @@ void SynologyClient::createFolderImpl(const QString &remotePath, bool retried, q
 }
 
 void SynologyClient::uploadFile(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
-                                qint64 localMtimeSecs, std::function<void(const UploadResult &result)> callback) {
-    uploadFileImpl(localRootPath, relativePath, remotePath, localMtimeSecs, false, m_authGeneration, std::move(callback));
+                                qint64 localMtimeSecs, bool allowOverwrite,
+                                std::function<void(const UploadResult &result)> callback) {
+    uploadFileImpl(localRootPath, relativePath, remotePath, localMtimeSecs, allowOverwrite, false, m_authGeneration, std::move(callback));
 }
 
 void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString &relativePath, const QString &remotePath,
-                                    qint64 localMtimeSecs, bool retried, quint64 authGen,
+                                    qint64 localMtimeSecs, bool allowOverwrite, bool retried, quint64 authGen,
                                     std::function<void(const UploadResult &result)> callback) {
     const QString attemptHost = m_baseUrl;
     const QString attemptUser = m_username;
@@ -1316,7 +1332,7 @@ void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString 
         addField(QStringLiteral("method"), QStringLiteral("upload"));
         addField(QStringLiteral("path"), destDir);
         addField(QStringLiteral("create_parents"), QStringLiteral("true"));
-        addField(QStringLiteral("overwrite"), QStringLiteral("true"));
+        addField(QStringLiteral("overwrite"), allowOverwrite ? QStringLiteral("true") : QStringLiteral("false"));
         if (localMtimeSecs > 0)
             addField(QStringLiteral("mtime"), QString::number(localMtimeSecs * 1000));
 
@@ -1352,7 +1368,7 @@ void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString 
     attachTlsPolicy(reply, authGen);
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, hashingDevice, localRootPath, relativePath, norm, localMtimeSecs, retried, authGen, attemptHost, attemptUser, callback]() {
+            [this, reply, hashingDevice, localRootPath, relativePath, norm, localMtimeSecs, allowOverwrite, retried, authGen, attemptHost, attemptUser, callback]() {
         const qint64 sentSize = hashingDevice->bytesTransferred();
         const qint64 expectedSize = hashingDevice->expectedFileSize();
         const bool truncated = hashingDevice->wasTruncated() || (sentSize != expectedSize);
@@ -1376,13 +1392,13 @@ void SynologyClient::uploadFileImpl(const QString &localRootPath, const QString 
             const int code = root.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
             if (isSessionExpiredCode(code) && !retried && !m_password.isEmpty()) {
                 performLogin(authGen, attemptHost, attemptUser, {},
-                             [this, localRootPath, relativePath, norm, localMtimeSecs, authGen, callback](bool ok, bool, const QString &err) {
+                             [this, localRootPath, relativePath, norm, localMtimeSecs, allowOverwrite, authGen, callback](bool ok, bool, const QString &err) {
                     if (!ok) {
                         if (callback)
                             callback({false, 0, 0, {}, err, {}, 0, {}, {}});
                         return;
                     }
-                    uploadFileImpl(localRootPath, relativePath, norm, localMtimeSecs, true, authGen, callback);
+                    uploadFileImpl(localRootPath, relativePath, norm, localMtimeSecs, allowOverwrite, true, authGen, callback);
                 });
                 return;
             }
@@ -1710,25 +1726,26 @@ void SynologyClient::downloadFileImpl(const QString &remotePath, const QString &
 }
 
 void SynologyClient::deletePath(const QString &remotePath, bool isDir,
-                                std::function<void(bool ok, const QString &error)> callback) {
+                                std::function<void(const DeleteResult &result)> callback) {
     const QString norm = normalizeRemotePath(remotePath);
     const quint64 authGen = m_authGeneration;
     if (!isDir) {
-        sendDeleteRequest(norm, false, authGen, callback);
+        sendDeleteRequest(norm, false, authGen, std::move(callback));
         return;
     }
 
     // Never recursively delete a remote directory: check if it still contains
-    // ignored or untracked children and preserve it when non-empty.
+    // ignored or untracked children and report a distinct non-deleted result so
+    // the caller keeps the directory tracked in the manifest.
     listFolder(norm, [this, norm, authGen, callback](bool ok, const QList<RemoteItem> &items, const QString &err) {
         if (!ok) {
             if (callback)
-                callback(false, err);
+                callback({false, false, false, err});
             return;
         }
         if (!items.isEmpty()) {
             if (callback)
-                callback(true, {});
+                callback({true, false, true, {}});
             return;
         }
         sendDeleteRequest(norm, false, authGen, callback);
@@ -1736,7 +1753,7 @@ void SynologyClient::deletePath(const QString &remotePath, bool isDir,
 }
 
 void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried, quint64 authGen,
-                                       std::function<void(bool ok, const QString &error)> callback) {
+                                       std::function<void(const DeleteResult &result)> callback) {
     const QString norm = normalizeRemotePath(remotePath);
     const QString attemptHost = m_baseUrl;
     const QString attemptUser = m_username;
@@ -1765,12 +1782,12 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried, 
         reply->deleteLater();
         if (authGen != m_authGeneration || attemptHost != m_baseUrl || attemptUser != m_username) {
             if (callback)
-                callback(false, tr("Connection attempt was superseded."));
+                callback({false, false, false, tr("Connection attempt was superseded.")});
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {
             if (callback)
-                callback(false, formatNetworkError(reply));
+                callback({false, false, false, formatNetworkError(reply)});
             return;
         }
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
@@ -1780,7 +1797,7 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried, 
                 performLogin(authGen, attemptHost, attemptUser, {}, [this, norm, authGen, callback](bool ok, bool, const QString &err) {
                     if (!ok) {
                         if (callback)
-                            callback(false, err);
+                            callback({false, false, false, err});
                         return;
                     }
                     sendDeleteRequest(norm, true, authGen, callback);
@@ -1791,11 +1808,11 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried, 
             // gone on the NAS; 900 and other errors are real deletion failures.
             if (code == 408 || (m_useDriveApi && (code == 1002 || code == 1003))) {
                 if (callback)
-                    callback(true, {});
+                    callback({true, true, false, {}});
                 return;
             }
             if (callback)
-                callback(false, describeErrorCode(code, false));
+                callback({false, false, false, describeErrorCode(code, false)});
             return;
         }
         const QString asyncTaskId = root.value(QStringLiteral("data")).toObject().value(QStringLiteral("async_task_id")).toString();
@@ -1804,20 +1821,34 @@ void SynologyClient::sendDeleteRequest(const QString &remotePath, bool retried, 
             return;
         }
         if (callback)
-            callback(true, {});
+            callback({true, true, false, {}});
     });
 }
 
 void SynologyClient::waitForDriveTask(const QString &taskId, const QString &deletedPath, int remainingAttempts,
-                                      quint64 authGen, std::function<void(bool ok, const QString &error)> callback) {
+                                      quint64 authGen, std::function<void(const DeleteResult &result)> callback) {
     if (authGen != m_authGeneration) {
         if (callback)
-            callback(false, tr("Connection attempt was superseded."));
+            callback({false, false, false, tr("Connection attempt was superseded.")});
         return;
     }
     if (remainingAttempts <= 0) {
-        if (callback)
-            callback(true, {});
+        // Never assume an async delete finished when the poll budget runs out:
+        // confirm via stat, otherwise leave state unknown so manifest and
+        // tombstone remain intact.
+        statRemoteItem(deletedPath, [callback](bool statOk, bool exists, const RemoteItem &, const QString &statErr) {
+            if (statOk && !exists) {
+                if (callback)
+                    callback({true, true, false, {}});
+                return;
+            }
+            if (callback) {
+                callback({false, false, false,
+                          !statOk && !statErr.isEmpty()
+                              ? statErr
+                              : tr("Could not confirm remote delete completed on the NAS.")});
+            }
+        });
         return;
     }
     const QUrl url = apiUrl(QStringLiteral("SYNO.SynologyDrive.Tasks"), QStringLiteral("entry.cgi"), {});
@@ -1831,12 +1862,14 @@ void SynologyClient::waitForDriveTask(const QString &taskId, const QString &dele
         reply->deleteLater();
         if (authGen != m_authGeneration) {
             if (callback)
-                callback(false, tr("Connection attempt was superseded."));
+                callback({false, false, false, tr("Connection attempt was superseded.")});
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {
+            // Treat poll transport/timeout failures as unknown (never as
+            // deleted) so manifest and tombstone stay in place until confirmed.
             if (callback)
-                callback(true, {});
+                callback({false, false, false, formatNetworkError(reply)});
             return;
         }
         const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
@@ -1849,12 +1882,12 @@ void SynologyClient::waitForDriveTask(const QString &taskId, const QString &dele
                                                 bool statOk, bool exists, const RemoteItem &, const QString &statErr) {
                     if (!statOk) {
                         if (callback)
-                            callback(false, statErr);
+                            callback({false, false, false, statErr});
                         return;
                     }
                     if (!exists) {
                         if (callback)
-                            callback(true, {});
+                            callback({true, true, false, {}});
                         return;
                     }
                     if (remainingAttempts > 1) {
@@ -1864,12 +1897,12 @@ void SynologyClient::waitForDriveTask(const QString &taskId, const QString &dele
                         return;
                     }
                     if (callback)
-                        callback(false, tr("Remote delete task failed on the NAS."));
+                        callback({false, false, false, tr("Could not confirm remote delete completed on the NAS.")});
                 });
                 return;
             }
             if (callback)
-                callback(false, describeErrorCode(code, false));
+                callback({false, false, false, describeErrorCode(code, false)});
             return;
         }
         const QJsonObject data = root.value(QStringLiteral("data")).toObject();
@@ -1878,7 +1911,7 @@ void SynologyClient::waitForDriveTask(const QString &taskId, const QString &dele
         if (status == QLatin1String("failed") || status == QLatin1String("error")
             || data.value(QStringLiteral("failed")).toInt(0) > 0) {
             if (callback)
-                callback(false, tr("Remote delete task failed on the NAS."));
+                callback({false, false, false, tr("Remote delete task failed on the NAS.")});
             return;
         }
         if (hasMore || status == QLatin1String("in_progress") || status == QLatin1String("running")) {
@@ -1888,6 +1921,6 @@ void SynologyClient::waitForDriveTask(const QString &taskId, const QString &dele
             return;
         }
         if (callback)
-            callback(true, {});
+            callback({true, true, false, {}});
     });
 }
